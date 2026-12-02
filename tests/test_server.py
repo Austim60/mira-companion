@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -35,6 +36,28 @@ class ServerTests(unittest.TestCase):
         response = self.client.post("/api/setup", json={"password": "long-test-password"})
         self.assertEqual(response.status_code, 200)
         return {"X-Mira-CSRF": response.json()["csrf"]}
+
+    def test_scheduled_task_api_requires_auth_and_supports_create_list_cancel(self):
+        self.assertEqual(self.client.get("/api/tasks").status_code, 401)
+        headers = self.login()
+        character = {"character_id": "mira", "display_name": "Mira", "personality": "温柔",
+                     "speaking_style": "简短", "background": "虚构", "boundaries": "尊重用户"}
+        self.assertEqual(self.client.post("/api/character", headers=headers,
+                                          json=character).status_code, 200)
+        tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        body = {"kind": "fixed", "instruction": "提醒我带简历", "fixed_text": "记得带简历",
+                "run_at": tomorrow}
+        self.assertEqual(self.client.post("/api/tasks", json=body).status_code, 403)
+        response = self.client.post("/api/tasks", headers=headers, json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        task_id = response.json()["id"]
+        items = self.client.get("/api/tasks").json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "pending")
+        self.assertEqual(self.client.post(f"/api/tasks/{task_id}/cancel",
+                                          headers=headers).status_code, 200)
+        self.assertEqual(self.client.get("/api/tasks").json()["items"][0]["status"],
+                         "cancelled")
 
     def test_setup_auth_and_single_bot_configuration(self):
         self.assertTrue(self.client.get("/api/session").json()["setup_required"])

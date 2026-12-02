@@ -21,6 +21,7 @@ from .memory_storage import MemoryRepository
 from .models import MiraError
 from .standalone import MiraRuntime, USER_ID
 from .storage import ConversationRepository
+from .scheduled import ScheduledTaskService
 
 
 class PasswordInput(BaseModel):
@@ -75,6 +76,16 @@ class OrganizeMemoryInput(BaseModel):
 
 class MergeMemoryInput(BaseModel):
     source_id: str
+
+
+class ScheduledTaskInput(BaseModel):
+    kind: str
+    instruction: str
+    run_at: str
+    fixed_text: str | None = None
+    recurrence: str = "once"
+    missed_policy: str | None = None
+    timezone_name: str | None = None
 
 
 def create_app(root=None, runtime=None):
@@ -451,6 +462,58 @@ def create_app(root=None, runtime=None):
                      _=Depends(session)):
         return {"lines": runtime.logs.tail(limit),
                 "file": str(runtime.logs.path)}
+
+    @app.get("/api/tasks")
+    def list_tasks(_=Depends(session)):
+        character = character_or_none()
+        if not character:
+            return {"items": [], "history": []}
+        repo = repository()
+        try:
+            service = ScheduledTaskService(load_settings(root, require_model=False), repo)
+            rows = service.list(USER_ID, character["character_id"])
+            history = service.list_recurring_runs(USER_ID, character["character_id"])
+            return {"items": [{key: row[key] for key in
+                    ("id", "origin", "kind", "recurrence", "missed_policy", "timezone_name",
+                     "instruction", "fixed_text", "local_at", "run_at", "updated_at", "status",
+                     "run_status", "run_error", "sent_text")} for row in rows],
+                    "history": [dict(row) for row in history]}
+        finally:
+            repo.close()
+
+    @app.post("/api/tasks")
+    def create_task(body: ScheduledTaskInput, _=Depends(mutation)):
+        character = character_or_none()
+        if not character:
+            raise MiraError("invalid_character")
+        settings = load_settings(root, require_model=False)
+        repo = repository()
+        try:
+            repo.bind_character(character["character_id"], settings.character_path)
+            row = ScheduledTaskService(settings, repo).create(
+                USER_ID, character["character_id"], body.kind,
+                body.instruction, body.run_at, body.fixed_text,
+                recurrence=body.recurrence, missed_policy=body.missed_policy,
+                timezone_name=body.timezone_name)
+            result = {"id": row["id"], "run_at": row["local_at"], "status": row["status"]}
+        finally:
+            repo.close()
+        runtime.events.add("scheduled", "定时任务已创建")
+        return result
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    def cancel_task(task_id: str, _=Depends(mutation)):
+        character = character_or_none()
+        if not character:
+            raise MiraError("invalid_character")
+        repo = repository()
+        try:
+            ScheduledTaskService(load_settings(root, require_model=False), repo).cancel(
+                USER_ID, character["character_id"], task_id)
+        finally:
+            repo.close()
+        runtime.events.add("scheduled", "定时任务已取消")
+        return {"cancelled": True}
 
     @app.post("/api/worker/check")
     async def check_worker(_=Depends(mutation)):

@@ -13,6 +13,40 @@ QQ_QUOTE_TOOL = {
 
 CHAT_TOOLS = [
     {
+        "type": "function", "function": {
+            "name": "create_scheduled_task",
+            "description": "仅在用户明确要求定时消息时创建 user_request；每天、每晚、每周使用 recurrence，run_at 为下一次带时区的时间。每天默认过时跳过，每周默认只补最近一次，可依用户意图设置 missed_policy。model_plan 仅允许主动联系已授权且有明确未来事件时创建一次性 generate 任务。创建成功后向用户确认具体时间与重复和过时策略。",
+            "parameters": {"type": "object", "properties": {
+                "origin": {"type": "string", "enum": ["user_request", "model_plan"]},
+                "kind": {"type": "string", "enum": ["fixed", "generate"]},
+                "instruction": {"type": "string", "description": "忠于用户本轮原话的任务目标"},
+                "run_at": {"type": "string", "description": "具体执行时间，ISO 8601 带时区"},
+                "fixed_text": {"type": "string", "description": "fixed 必填的到点发送文字"},
+                "recurrence": {"type": "string", "enum": ["once", "daily", "weekly"],
+                               "description": "once, daily or weekly; weekly uses the weekday of run_at"},
+                "missed_policy": {"type": "string", "enum": ["skip", "latest"],
+                                  "description": "skip stale occurrences or send only the latest; defaults daily=skip, weekly=latest"},
+                "timezone_name": {"type": "string", "description": "IANA timezone for local wall time, e.g. Asia/Shanghai"},
+            }, "required": ["origin", "kind", "instruction", "run_at"],
+                "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "list_scheduled_tasks",
+            "description": "用户要查看、取消定时任务时先列出任务及 ID 和绝对时间。",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "cancel_scheduled_task", "description": "用户明确要求取消某项任务时按列表 ID 取消。",
+            "parameters": {"type": "object", "properties": {
+                "id": {"type": "string"},
+            }, "required": ["id"], "additionalProperties": False},
+        },
+    },
+    {
         "type": "function",
         "function": {
             "name": "list_memories",

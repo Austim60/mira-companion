@@ -9,6 +9,7 @@ from .context import build_context, local_time
 from .model_tools import CHAT_TOOLS, QQ_QUOTE_TOOL
 from .memory import MemoryService
 from .models import ConversationResult, MiraError
+from .scheduled import ScheduledTaskService
 
 
 class ConversationService:
@@ -139,6 +140,40 @@ class ConversationService:
             if not isinstance(arguments, dict):
                 raise MiraError("invalid_tool_arguments")
             name = call["function"]["name"]
+            if name == "create_scheduled_task":
+                if (set(arguments) - {"origin", "kind", "instruction", "run_at", "fixed_text",
+                                     "recurrence", "missed_policy", "timezone_name"} or
+                    not all(isinstance(arguments.get(key), str) for key in
+                            ("origin", "kind", "instruction", "run_at"))):
+                    raise MiraError("invalid_tool_arguments")
+                task = ScheduledTaskService(self.settings, self.repository).create(
+                    turn["user_id"], turn["character_id"], arguments["kind"],
+                    arguments["instruction"], arguments["run_at"],
+                    arguments.get("fixed_text"), source_turn=turn,
+                    origin=arguments["origin"],
+                    recurrence=arguments.get("recurrence", "once"),
+                    missed_policy=arguments.get("missed_policy"),
+                    timezone_name=arguments.get("timezone_name"),
+                )
+                return {"saved": True, "id": task["id"], "kind": task["kind"],
+                        "run_at": task["local_at"], "instruction": task["instruction"],
+                        "recurrence": task["recurrence"], "missed_policy": task["missed_policy"]}
+            if name == "list_scheduled_tasks":
+                if arguments:
+                    raise MiraError("invalid_tool_arguments")
+                rows = ScheduledTaskService(self.settings, self.repository).list(
+                    turn["user_id"], turn["character_id"])
+                return {"tasks": [{"id": row["id"], "kind": row["kind"],
+                                    "recurrence": row["recurrence"],
+                                    "missed_policy": row["missed_policy"],
+                                    "run_at": row["local_at"], "status": row["status"],
+                                    "instruction": row["instruction"]} for row in rows[:20]]}
+            if name == "cancel_scheduled_task":
+                if set(arguments) != {"id"} or not isinstance(arguments["id"], str):
+                    raise MiraError("invalid_tool_arguments")
+                ScheduledTaskService(self.settings, self.repository).cancel(
+                    turn["user_id"], turn["character_id"], arguments["id"])
+                return {"cancelled": True, "id": arguments["id"]}
             if name == "quote_current_message":
                 if arguments or not turn["source"].startswith("qq:"):
                     raise MiraError("invalid_tool_arguments")
@@ -307,6 +342,12 @@ class ConversationService:
             follow_ups = self.repository.list_follow_ups(
                 turn["user_id"], turn["character_id"]
             )
+            tasks = ScheduledTaskService(self.settings, self.repository).list(
+                turn["user_id"], turn["character_id"]
+            )
+            sent_tasks = self.repository.recent_scheduled_messages(
+                turn["user_id"], turn["character_id"]
+            )
             memories = self.memory.recall(
                 turn["user_id"], turn["character_id"], user_message["text"], turn_id
             )
@@ -314,7 +355,7 @@ class ConversationService:
             messages = build_context(character, history, user_message["text"],
                                      user_message["occurred_at"], self.settings.char_budget,
                                      preferences, contact_pause, last_contact, follow_ups,
-                                     memories, handoff)
+                                     memories, handoff, tasks, sent_tasks)
         except MiraError as exc:
             self.repository.mark_failed(turn_id, exc.code)
             return self._result(self.repository.get_turn(turn_id))

@@ -478,6 +478,11 @@ class MemoryRepository:
                     "WHERE source_turn_id=? AND status='pending'",
                     (now, turn_id),
                 )
+                self.connection.execute(
+                    "UPDATE scheduled_tasks SET status='cancelled',version=version+1,updated_at=? "
+                    "WHERE source_turn_id=? AND status='pending'",
+                    (now, turn_id),
+                )
             self.connection.execute(
                 "INSERT OR IGNORE INTO memory_suppressions (turn_id,created_at) "
                 "SELECT query_turn_id,? FROM memory_recall_logs "

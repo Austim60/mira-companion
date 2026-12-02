@@ -173,6 +173,8 @@ class ProactiveService:
             return "quiet_hours"
         if self.repository.proactive_sent_since(user_id, character_id, self._day_start(now)):
             return "daily_limit"
+        if self.repository.scheduled_sent_since(user_id, character_id, self._day_start(now)):
+            return "daily_limit"
         recent = self.repository.recent_completed_messages(user_id, character_id, 1)
         if not recent:
             return "no_conversation"
@@ -181,6 +183,10 @@ class ProactiveService:
             return "recent_conversation"
         last_contact = self.repository.recent_proactive(user_id, character_id)
         if last_contact and datetime.fromisoformat(last_contact["created_at"]) >= last_user:
+            return "awaiting_reply"
+        if self.repository.scheduled_sent_since(
+            user_id, character_id, last_user.astimezone(timezone.utc).isoformat()
+        ):
             return "awaiting_reply"
         return "allowed"
 

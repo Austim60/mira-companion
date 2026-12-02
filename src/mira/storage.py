@@ -115,6 +115,32 @@ class ConversationRepository:
                 );
                 CREATE INDEX IF NOT EXISTS follow_ups_due
                     ON follow_ups(user_id, character_id, status, due_at);
+                CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+                    character_id TEXT NOT NULL REFERENCES characters(character_id),
+                    source_turn_id TEXT REFERENCES turns(id), source_key TEXT,
+                    origin TEXT NOT NULL DEFAULT 'user_request',
+                    kind TEXT NOT NULL CHECK(kind IN ('fixed','generate')),
+                    recurrence TEXT NOT NULL DEFAULT 'once',
+                    missed_policy TEXT NOT NULL DEFAULT 'skip',
+                    timezone_name TEXT,
+                    anchor_at TEXT,
+                    instruction TEXT NOT NULL, fixed_text TEXT,
+                    local_at TEXT NOT NULL, run_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN
+                        ('pending','completed','cancelled','missed','unknown','failed')),
+                    version INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE(source_turn_id, source_key)
+                );
+                CREATE INDEX IF NOT EXISTS scheduled_tasks_due
+                    ON scheduled_tasks(status, run_at);
+                CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+                    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES scheduled_tasks(id),
+                    scheduled_for TEXT NOT NULL, status TEXT NOT NULL,
+                    text TEXT, error_code TEXT, claimed_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, UNIQUE(task_id, scheduled_for)
+                );
             """)
             columns = {row[1] for row in self.connection.execute(
                 "PRAGMA table_info(proactive_decisions)"
@@ -123,6 +149,28 @@ class ConversationRepository:
                 self.connection.execute(
                     "ALTER TABLE proactive_decisions ADD COLUMN follow_up_id TEXT"
                 )
+            task_columns = {row[1] for row in self.connection.execute(
+                "PRAGMA table_info(scheduled_tasks)"
+            )}
+            if "origin" not in task_columns:
+                self.connection.execute(
+                    "ALTER TABLE scheduled_tasks ADD COLUMN origin TEXT NOT NULL DEFAULT 'user_request'"
+                )
+            for column, definition in (
+                ("recurrence", "TEXT NOT NULL DEFAULT 'once'"),
+                ("missed_policy", "TEXT NOT NULL DEFAULT 'skip'"),
+                ("timezone_name", "TEXT"),
+                ("anchor_at", "TEXT"),
+            ):
+                if column not in task_columns:
+                    self.connection.execute(f"ALTER TABLE scheduled_tasks ADD COLUMN {column} {definition}")
+            self.connection.execute("DROP INDEX IF EXISTS scheduled_tasks_pending_unique")
+            self.connection.execute(
+                "CREATE UNIQUE INDEX scheduled_tasks_pending_unique ON scheduled_tasks "
+                "(user_id, character_id, kind, instruction, run_at, "
+                "IFNULL(fixed_text,''), recurrence, missed_policy, IFNULL(timezone_name,'')) "
+                "WHERE status='pending'"
+            )
             self.connection.execute(
                 "INSERT OR IGNORE INTO schema_migrations VALUES (1, ?)", (utc_now(),)
             )
@@ -141,6 +189,9 @@ class ConversationRepository:
             self.connection.execute(
                 "INSERT OR IGNORE INTO schema_migrations VALUES (6, ?)", (utc_now(),)
             )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO schema_migrations VALUES (7, ?)", (utc_now(),)
+            )
             migrate_memory(self.connection)
 
     def bind_character(self, character_id, config_path):
@@ -155,6 +206,23 @@ class ConversationRepository:
 
     def recover_pending(self):
         with self.connection:
+            self.connection.execute(
+                "DELETE FROM scheduled_task_runs WHERE status IN ('claimed','generating')"
+            )
+            self.connection.execute(
+                "DELETE FROM scheduled_tasks WHERE status='pending' AND source_turn_id IN "
+                "(SELECT id FROM turns WHERE status='pending')"
+            )
+            self.connection.execute(
+                "UPDATE scheduled_task_runs SET status='unknown',error_code='delivery_unknown',updated_at=? "
+                "WHERE status='sending'", (utc_now(),)
+            )
+            self.connection.execute(
+                "UPDATE scheduled_tasks SET status='unknown',updated_at=? WHERE id IN "
+                "(SELECT task_id FROM scheduled_task_runs WHERE status='unknown') "
+                "AND status='pending' AND recurrence='once'",
+                (utc_now(),)
+            )
             self.connection.execute(
                 "DELETE FROM follow_ups WHERE status='pending' AND source_turn_id IN "
                 "(SELECT id FROM turns WHERE status='pending')"
@@ -377,6 +445,7 @@ class ConversationRepository:
             allowed = (self.proactive_enabled(user_id, character_id) and
                        self.get_contact_pause(user_id, character_id, now) is None and
                        self.proactive_sent_since(user_id, character_id, day_start) == 1 and
+                       not self.scheduled_sent_since(user_id, character_id, day_start) and
                        (row["follow_up_id"] is None or
                         self.follow_up_pending(row["follow_up_id"], now)))
             if not allowed:
@@ -393,6 +462,21 @@ class ConversationRepository:
             "AND status='sent' ORDER BY created_at DESC LIMIT 1",
             (user_id, character_id),
         ).fetchone()
+
+    def scheduled_sent_since(self, user_id, character_id, since):
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM scheduled_task_runs r JOIN scheduled_tasks t ON t.id=r.task_id "
+            "WHERE t.user_id=? AND t.character_id=? AND r.status IN ('sending','submitted','unknown') "
+            "AND r.updated_at>=?", (user_id, character_id, since),
+        ).fetchone()[0]
+
+    def recent_scheduled_messages(self, user_id, character_id, limit=3):
+        return self.connection.execute(
+            "SELECT r.text,r.updated_at,r.scheduled_for FROM scheduled_task_runs r "
+            "JOIN scheduled_tasks t ON t.id=r.task_id WHERE t.user_id=? AND t.character_id=? "
+            "AND r.status='submitted' ORDER BY r.updated_at DESC LIMIT ?",
+            (user_id, character_id, limit),
+        ).fetchall()
 
     def proactive_sent_since(self, user_id, character_id, since):
         return self.connection.execute(
@@ -565,6 +649,10 @@ class ConversationRepository:
                     "DELETE FROM follow_ups WHERE source_turn_id=? AND status='pending'",
                     (turn_id,),
                 )
+                self.connection.execute(
+                    "DELETE FROM scheduled_tasks WHERE source_turn_id=? AND status='pending'",
+                    (turn_id,),
+                )
             elif status == "completed":
                 self.connection.execute(
                     "INSERT OR IGNORE INTO memory_jobs (turn_id,queued_at) VALUES (?,?)",
@@ -581,6 +669,10 @@ class ConversationRepository:
                 raise MiraError("invalid_turn_state")
             self.connection.execute(
                 "DELETE FROM follow_ups WHERE source_turn_id=? AND status='pending'",
+                (turn_id,),
+            )
+            self.connection.execute(
+                "DELETE FROM scheduled_tasks WHERE source_turn_id=? AND status='pending'",
                 (turn_id,),
             )
 

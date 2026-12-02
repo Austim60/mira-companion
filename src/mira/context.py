@@ -8,7 +8,8 @@ def local_time(occurred_at):
 
 
 def build_context(character, history, current, current_at, budget, preferences=(),
-                  contact_pause=None, last_contact=None, follow_ups=(), memories=(), handoff=None):
+                  contact_pause=None, last_contact=None, follow_ups=(), memories=(), handoff=None,
+                  scheduled_tasks=(), scheduled_messages=()):
     system = ("你是虚拟角色，以下是角色设定。尊重用户的现实生活与自主选择。\n" +
               "角色名称：" + character['display_name'] + "\n性格：" + character['personality'] +
               "\n表达习惯：" + character['speaking_style'] + "\n背景（角色设定）：" + character['background'] +
@@ -37,9 +38,21 @@ def build_context(character, history, current, current_at, budget, preferences=(
                "保存候选不保证届时会联系，仍受时段、暂停、频率和当时判断限制；不要承诺一定会来问。"
                "用户说不用跟进时，只确认不再主动询问该事项，不要扩大为永远不再提及；"
                "这一轮也不要继续追问该事项或用户对此的感受。")
+    system += ("用户本轮明确要求在具体时间提醒或发消息时，可用 user_request 创建定时任务。"
+               "已获主动联系授权且用户本轮说了有具体时间的未来事项时，若确有自然理由，可用 model_plan 自行安排一次到点生成；"
+               "没有授权、时间含糊、用户只说旧事时不得安排。创建成功后报出绝对日期时间，失败不能承诺会提醒。"
+               "用户要看或取消任务时分别调用 list_scheduled_tasks 和 cancel_scheduled_task。"
+               "定时任务与随机主动联系是不同的功能。")
     system += ("用户明确要求记住、查看、核对原话、更正或忘记记忆时，按意图使用记忆工具。"
                "只有工具确认成功才能说已经保存、更正或忘记。"
                "下方的记忆是有来源的检索结果，不是用户当前原话；不得把概括当作逐字引述。")
+    system += ('\nFor explicit daily or weekly reminders use create_scheduled_task with '
+               'recurrence=daily/weekly and run_at as the next occurrence with UTC offset. '
+               'Weekly uses that weekday. Daily defaults to skipping stale occurrences; '
+               'weekly defaults to sending only the latest missed occurrence. '
+               'For bedtime reminders use skip; for weekly reviews use latest. '
+               'Acknowledge the recurrence and missed policy to the user. '
+               'Do not create recurring tasks from model_plan.')
     if contact_pause:
         until = contact_pause['paused_until']
         system += ('\n当前主动联系已暂停；' +
@@ -53,6 +66,19 @@ def build_context(character, history, current, current_at, budget, preferences=(
         for item in follow_ups[:5]:
             system += ('\n' + item['id'] + '：' + item['topic'] +
                        '；最早联系：' + local_time(item['due_at']))
+    pending_tasks = sorted((item for item in scheduled_tasks if item['status'] == 'pending'),
+                           key=lambda item: item['run_at'])[:5]
+    for item in pending_tasks:
+        system += ('\n已设定任务[' + item['id'] + ']：' + item['instruction'] +
+                   '；执行时间：' + item['local_at'])
+    for item in pending_tasks:
+        if item['recurrence'] != 'once':
+            system += ('\nRecurring task [' + item['id'] + ']: ' + item['recurrence'] +
+                       ', missed=' + item['missed_policy'] +
+                       ', next=' + item['local_at'])
+    for item in reversed(scheduled_messages):
+        system += ('\n你已主动发送过的定时消息（' + local_time(item['updated_at']) +
+                   '）：' + item['text'][:300])
     if preferences:
         system += '\n以下是用户当前明确规则，优先于角色习惯及历史对话：'
     for preference in preferences:

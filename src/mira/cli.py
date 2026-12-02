@@ -12,6 +12,7 @@ from .models import MessageInput, MiraError
 from .memory import MemoryService
 from .provider import OpenAICompatibleProvider
 from .proactive import ProactiveService, proactive_result_message
+from .scheduled import ScheduledTaskService
 from .storage import ConversationRepository
 
 
@@ -41,6 +42,14 @@ def _run_proactive(settings, user_id, character, stop, wake):
             should_stop=stop.is_set,
         )
         while not stop.is_set():
+            try:
+                ScheduledTaskService(
+                    settings, repository, provider,
+                    lambda text: print(f"\n{character['display_name']}（定时）：{text}\n> ",
+                                       end="", flush=True),
+                ).run_due(user_id, character["character_id"])
+            except Exception as exc:
+                print("\n定时任务检查失败：" + getattr(exc, "code", type(exc).__name__), flush=True)
             try:
                 memory.run_due()
             except Exception as exc:

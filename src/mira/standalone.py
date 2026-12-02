@@ -21,6 +21,7 @@ from .memory import MemoryService
 from .models import MessageInput, MiraError
 from .provider import OpenAICompatibleProvider
 from .proactive import ProactiveService, proactive_result_message
+from .scheduled import ScheduledTaskService
 from .storage import ConversationRepository
 
 
@@ -311,6 +312,14 @@ class QQConnection:
                                  markdown=False, retries=1)
         self.runtime.events.add("proactive", "主动消息已提交 QQ")
 
+    async def send_scheduled(self, text):
+        bot = self.runtime.config.bot()
+        if self.api is None or self.status != "connected" or not bot.get("allowed_user_id"):
+            raise MiraError("qq_disconnected")
+        await self.api.send_text("c2c", bot["allowed_user_id"], text,
+                                 markdown=False, retries=1)
+        self.runtime.events.add("scheduled", "定时消息已提交 QQ")
+
 
 class MiraRuntime:
     """Own the server's single QQ connection, onboarding, and maintenance loop."""
@@ -375,19 +384,32 @@ class MiraRuntime:
 
     def run_due(self):
         settings = load_settings(self.root, require_model=False)
-        if not all((settings.base_url, settings.api_key, settings.model)):
-            return
         character = load_character(settings.character_path)
         repository = ConversationRepository(settings.database_path)
         try:
-            provider = OpenAICompatibleProvider(settings)
+            has_model = all((settings.base_url, settings.api_key, settings.model))
+            provider = OpenAICompatibleProvider(settings) if has_model else None
+            repository.bind_character(character["character_id"], settings.character_path)
+            bot = self.config.bot()
+            connected = self.qq.status == "connected" and bool(bot.get("allowed_user_id"))
+            def deliver_scheduled(text):
+                future = asyncio.run_coroutine_threadsafe(
+                    self.qq.send_scheduled(text), self.loop
+                )
+                future.result(timeout=30)
+            count = ScheduledTaskService(
+                settings, repository, provider, deliver_scheduled if connected else None
+            ).run_due(USER_ID, character["character_id"])
+            if count:
+                self.events.add("scheduled", "定时任务已执行", detail={"count": count})
+            if not has_model:
+                return
             service = ConversationService(settings, repository, provider)
             service.prepare()
             count = MemoryService(settings, repository, provider).run_due()
             if count:
                 self.events.add("memory", "已整理对话记忆")
-            bot = self.config.bot()
-            if (self.qq.status == "connected" and bot.get("allowed_user_id") and
+            if (connected and
                 repository.proactive_enabled(USER_ID, character["character_id"])):
                 def deliver(text):
                     future = asyncio.run_coroutine_threadsafe(

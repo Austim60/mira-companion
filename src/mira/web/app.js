@@ -1,8 +1,8 @@
 const $ = id => document.getElementById(id);
 const state = { csrf: '', setup: false, page: 'overview', data: null, memories: [], selected: null, onboardTimer: null, logTab: 'runtime', logTimer: null, runtimeLines: [] };
-const pageNames = {overview:'总览',bot:'机器人接入',character:'角色与模型',memory:'记忆',logs:'日志'};
+const pageNames = {overview:'总览',bot:'机器人接入',character:'角色与模型',tasks:'定时任务',memory:'记忆',logs:'日志'};
 const statuses = {connected:'已连接',connecting:'正在连接',reconnecting:'正在重连',disconnected:'未连接',error:'连接错误'};
-const logCategories = {qq:'QQ 连接',chat:'私聊',proactive:'主动联系',worker:'后台任务',memory:'记忆',admin:'管理端',model:'模型',character:'角色'};
+const logCategories = {qq:'QQ 连接',chat:'私聊',proactive:'主动联系',scheduled:'定时任务',worker:'后台任务',memory:'记忆',admin:'管理端',model:'模型',character:'角色'};
 const logCodeDescriptions = {
   recent_conversation:'最近六小时聊过天，暂不主动联系。',
   awaiting_reply:'上一条主动消息尚未得到回复，暂不重复联系。',
@@ -24,7 +24,10 @@ const errors = {
   invalid_model_settings:'请检查模型地址、温度和输出上限。',invalid_memory_correction:'请填写不超过 300 字的更正内容。',
   memory_not_found:'这条记忆已不存在，请刷新列表。',
   invalid_memory_organization:'类别或类型无效。',invalid_memory_confirmation:'这条记忆的表达性质需要先核对并更正内容，才能确认。',
-  invalid_memory_merge:'只能合并同一类型、表达性质相同的已确认记忆。'
+  invalid_memory_merge:'只能合并同一类型、表达性质相同的已确认记忆。',
+  invalid_scheduled_task:'请填写有效的任务目标和发送文字。',invalid_scheduled_time:'请设置未来一年内的具体时间。',
+  scheduled_task_not_cancellable:'任务已经执行或正在发送，无法取消，请刷新列表。',
+  invalid_scheduled_source:'请明确说出希望 Mira 到点提醒或发消息的要求。'
 };
 const memoryKinds={daily_fragment:'日常片段',interest:'兴趣',user_fact:'用户事实',episode:'普通事件',important_event:'重要事件',shared_experience:'共同经历',plan:'计划'};
 const memoryStatuses={active:'有效',candidate:'待核对',disputed:'有争议',open:'进行中',resolved:'已结束'};
@@ -62,8 +65,66 @@ function navigate(page) {
   document.querySelectorAll('.page').forEach(node=>node.classList.toggle('active',node.id===`page-${page}`));
   $('top-title').textContent=pageNames[page];
   if(page==='memory') refreshMemoryPage(); if(page==='logs') showLogTab(state.logTab);
+  if(page==='tasks') loadTasks();
 }
-const expandedMemoryCategories = new Set();
+
+function taskTimeWithOffset(local) {
+  const date=new Date(local);
+  if(Number.isNaN(date.getTime()))throw new Error('请填写有效的当地时间');
+  const minutes=-date.getTimezoneOffset(), sign=minutes>=0?'+':'-';
+  return `${local.length===16?local+':00':local}${sign}${String(Math.floor(Math.abs(minutes)/60)).padStart(2,'0')}:${String(Math.abs(minutes)%60).padStart(2,'0')}`;
+}
+function toggleTaskKind() {
+  const fixed=$('task-kind').value==='fixed';
+  $('task-fixed-label').classList.toggle('hidden',!fixed);
+  $('task-form').elements.fixed_text.required=fixed;
+}
+function toggleTaskRecurrence() {
+  const recurrence=$('task-recurrence').value;
+  $('task-missed-label').classList.toggle('hidden',recurrence==='once');
+  $('task-missed').value=recurrence==='weekly'?'latest':'skip';
+}
+async function loadTasks() {
+  try {
+    const data=await request('/api/tasks');
+    const pending=data.items.filter(item=>item.status==='pending')
+      .sort((a,b)=>new Date(a.run_at)-new Date(b.run_at));
+    const history=[
+      ...data.items.filter(item=>item.status!=='pending')
+        .map(item=>({...item,history_at:item.updated_at})),
+      ...(data.history||[])
+    ].sort((a,b)=>new Date(b.history_at)-new Date(a.history_at));
+    $('task-pending-count').textContent=`${pending.length} 项`;
+    $('task-history-count').textContent=`${history.length} 条`;
+    renderTaskList('task-list',pending,'暂无待执行任务');
+    renderTaskList('task-history-list',history,'暂无历史记录');
+  }catch(error){toast(error.message,true);}
+}
+function renderTaskList(id,items,emptyText) {
+  const list=$(id);list.replaceChildren();
+  if(!items.length){const empty=document.createElement('div');empty.className='empty';empty.textContent=emptyText;list.append(empty);return;}
+  const labels={pending:'等待执行',completed:'已提交 QQ',submitted:'已提交 QQ',cancelled:'已取消',missed:'已错过',skipped:'已跳过',unknown:'发送结果不确定',failed:'执行失败'};
+  for(const item of items){
+    const row=document.createElement('div');row.className='task-item';
+    const title=document.createElement('strong');title.textContent=item.instruction;
+    const origin=item.origin==='model_plan'?'Mira 安排':item.origin==='admin'?'管理端设置':'聊天中指定';
+    const meta=document.createElement('span');
+    meta.textContent=`${new Date(item.local_at).toLocaleString()} · ${origin} · ${item.kind==='fixed'?'固定文字':'到点生成'} · ${labels[item.status]||item.status}`;
+    if(item.recurrence!=='once')meta.textContent+=` · ${item.recurrence==='daily'?'每天':'每周'} · ${item.missed_policy==='latest'?'只补最近一次':'过时跳过'}`;
+    row.append(title,meta);
+    const message=item.status==='pending'
+      ?(item.kind==='fixed'?item.fixed_text:null)
+      :(item.sent_text||(item.status==='completed'&&item.kind==='fixed'?item.fixed_text:null));
+    if(message){const paragraph=document.createElement('p');paragraph.textContent=message;row.append(paragraph);}
+    if(item.run_error){const error=document.createElement('small');error.textContent=`原因：${item.run_error}`;row.append(error);}
+    if(item.status==='pending'){
+      const cancel=document.createElement('button');cancel.type='button';cancel.className='secondary';cancel.textContent='取消任务';
+      cancel.addEventListener('click',async()=>{try{await request(`/api/tasks/${encodeURIComponent(item.id)}/cancel`,'POST');toast('任务已取消');await loadTasks();}catch(error){toast(error.message,true);}});
+      row.append(cancel);
+    }
+    list.append(row);
+  }
+}const expandedMemoryCategories = new Set();
 let historyCursor = null;
 let historyRequest = 0;
 function refreshMemoryPage() {
@@ -338,6 +399,24 @@ function wireEvents() {
   $('onboard-start').addEventListener('click',async()=>{const replace=Boolean(state.data?.bot.app_id);if(replace&&!confirm('扫码接入会替换当前机器人连接，角色和记忆会保留。继续吗？'))return;try{await request('/api/onboard/start','POST',{replace});$('onboard-progress').classList.remove('hidden');await pollOnboard();}catch(error){toast(error.message,true);}});
   $('character-form').addEventListener('submit',async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(event.target));try{await request('/api/character','POST',data);toast('角色设定已保存');await refreshState(true);}catch(error){toast(error.message,true);}});
   $('model-form').addEventListener('submit',async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(event.target));try{await request('/api/model','POST',data);event.target.elements.api_key.value='';toast('模型配置已保存');await refreshState(true);}catch(error){toast(error.message,true);}});
+  $('task-kind').addEventListener('change',toggleTaskKind);toggleTaskKind();
+  $('task-recurrence').addEventListener('change',toggleTaskRecurrence);toggleTaskRecurrence();
+  $('tasks-refresh').addEventListener('click',loadTasks);
+  $('task-form').addEventListener('submit',async event=>{
+    event.preventDefault();const form=event.target;
+    try{
+      const kind=form.elements.kind.value;
+      const result=await request('/api/tasks','POST',{
+        kind, instruction:form.elements.instruction.value.trim(),
+        run_at:taskTimeWithOffset(form.elements.local_time.value),
+        fixed_text:kind==='fixed'?form.elements.fixed_text.value.trim():null,
+        recurrence:form.elements.recurrence.value,
+        missed_policy:form.elements.recurrence.value==='once'?null:form.elements.missed_policy.value,
+        timezone_name:form.elements.recurrence.value==='once'?null:Intl.DateTimeFormat().resolvedOptions().timeZone
+      });
+      toast(`已设置：${new Date(result.run_at).toLocaleString()}`);form.reset();toggleTaskKind();toggleTaskRecurrence();await loadTasks();
+    }catch(error){toast(error.message,true);}
+  });
   $('memory-refresh').addEventListener('click',refreshMemoryPage);$('logs-refresh').addEventListener('click',loadLogs);
   $('memory-search').addEventListener('input',()=>{expandedMemoryCategories.clear();renderMemories();});
   $('memory-status-filter').addEventListener('change',()=>{expandedMemoryCategories.clear();renderMemories();});

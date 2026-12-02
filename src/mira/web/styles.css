@@ -36,4 +36,19 @@ main{padding:30px 34px 70px;max-width:1500px;margin:auto}.page{display:none}.pag
 .runtime-empty{color:#8293ab;text-align:center;padding:125px 10px}
 .runtime-console+.form-help{margin-top:10px}
 #runtime-file{font-size:11px;overflow-wrap:anywhere;text-align:right;max-width:60%}
+.task-panels{display:grid;gap:17px;min-width:0}.task-section-count{font-size:12px;color:#8593a7}.task-list{display:grid;gap:10px;max-height:620px;overflow:auto}.task-item{display:grid;gap:8px;padding:14px;border:1px solid #e5ebf5;border-radius:10px;background:#fafbfe;color:#34445e;font-size:12px;overflow-wrap:anywhere}.task-item strong{font-size:14px}.task-item span,.task-item small{color:#75849a}.task-item p{margin:0;white-space:pre-wrap;line-height:1.55}.task-item button{justify-self:start}
 @media(max-width:650px){.runtime-controls input[type=search]{flex-basis:100%}.runtime-console{min-height:280px;max-height:520px;font-size:11px}.log-tab{padding:10px 13px}}
+
+/* The two task lists share the height of the creation panel on desktop. */
+#page-tasks .task-layout{grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+#page-tasks .task-layout>.panel{min-width:0}
+#page-tasks .task-panels{height:100%;min-height:0;grid-template-rows:repeat(2,minmax(0,1fr))}
+#page-tasks .task-panels>.panel{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+#page-tasks .task-panels .task-list{display:flex;flex-direction:column;min-height:0;max-height:none;overflow-y:auto}
+#page-tasks .task-panels .task-list .empty{flex:1;display:grid;place-items:center;min-height:100px}
+@media(max-width:650px){
+  #page-tasks .task-layout{grid-template-columns:minmax(0,1fr)}
+  #page-tasks .task-panels{height:auto;grid-template-rows:none}
+  #page-tasks .task-panels>.panel{min-height:240px}
+  #page-tasks .task-panels .task-list{max-height:340px}
+}

@@ -30,6 +30,7 @@
         <button class="nav-item active" data-page="overview"><span class="nav-icon">◫</span> 总览</button>
         <button class="nav-item" data-page="bot"><span class="nav-icon">◎</span> 机器人接入</button>
         <button class="nav-item" data-page="character"><span class="nav-icon">✦</span> 角色与模型</button>
+        <button class="nav-item" data-page="tasks"><span class="nav-icon">◷</span> 定时任务</button>
         <button class="nav-item" data-page="memory"><span class="nav-icon">▤</span> 记忆</button>
         <button class="nav-item" data-page="logs"><span class="nav-icon">≡</span> 日志</button>
       </nav>
@@ -74,6 +75,14 @@
           <div class="grid-two align-start">
             <article class="panel"><div class="panel-heading"><h2>角色设定</h2></div><form id="character-form" class="form-grid"><label>角色 ID<input name="character_id" required></label><label>显示名称<input name="display_name" required></label><label>性格<textarea name="personality" rows="3" required></textarea></label><label>说话方式<textarea name="speaking_style" rows="3" required></textarea></label><label>角色背景<textarea name="background" rows="4" required></textarea></label><label>互动边界<textarea name="boundaries" rows="4" required></textarea></label><div class="form-actions"><button class="primary" type="submit">保存角色</button></div></form></article>
             <article class="panel"><div class="panel-heading"><h2>模型服务</h2></div><form id="model-form" class="form-grid"><label>接口地址<input name="base_url" type="url" placeholder="https://…"></label><label>模型名称<input name="model"></label><label>API Key<input name="api_key" type="password" autocomplete="new-password" placeholder="已保存时可留空"></label><div class="form-row"><label>温度<input name="temperature" type="number" min="0" max="2" step="0.1"></label><label>最大输出 Token<input name="max_output_tokens" type="number" min="1" max="8192"></label></div><p class="form-help">密钥仅保存在本机配置文件中，不会在页面回显。</p><div class="form-actions"><button class="primary" type="submit">保存模型</button></div></form></article>
+          </div>
+        </section>
+
+        <section id="page-tasks" class="page">
+          <div class="page-heading"><div><p class="eyebrow">指定时间发起对话</p><h1>定时任务</h1><p>任务按设定的日期和时间执行，与日常主动联系分开。</p></div><button id="tasks-refresh" class="secondary" type="button">刷新</button></div>
+          <div class="grid-two task-layout">
+            <article class="panel"><div class="panel-heading"><h2>创建任务</h2></div><form id="task-form" class="form-grid"><label>任务类型<select name="kind" id="task-kind"><option value="fixed">固定文字提醒</option><option value="generate">到点生成文字</option></select></label><label>执行时间（此电脑当地时间）<input name="local_time" type="datetime-local" required></label><label>任务目标<textarea name="instruction" rows="3" maxlength="300" required placeholder="例如：提醒我带简历"></textarea></label><label>&#37325;&#22797;&#39057;&#29575;<select name="recurrence" id="task-recurrence"><option value="once">&#19968;&#27425;</option><option value="daily">&#27599;&#22825;</option><option value="weekly">&#27599;&#21608;</option></select></label><label id="task-missed-label" class="hidden">&#36807;&#26102;&#31574;&#30053;<select name="missed_policy" id="task-missed"><option value="skip">&#36339;&#36807;</option><option value="latest">&#21482;&#34917;&#26368;&#36817;&#19968;&#27425;</option></select></label><label id="task-fixed-label">发送文字<textarea name="fixed_text" rows="3" maxlength="300" required placeholder="例如：小墨，出门前记得带简历。"></textarea></label><p class="form-help">&#39318;&#27425;&#25191;&#34892;&#26102;&#38388;&#25353;&#26412;&#22320;&#26102;&#21306;&#35774;&#23450;&#12290;&#27599;&#22825;&#40664;&#35748;&#36807;&#26102;&#36339;&#36807;&#65307;&#27599;&#21608;&#40664;&#35748;&#21482;&#34917;&#26368;&#36817;&#19968;&#27425;&#12290;&#19968;&#27425;&#24615;&#20219;&#21153;&#36807;&#26102; 10 &#20998;&#38047;&#36339;&#36807;&#12290;</p><div class="form-actions"><button class="primary" type="submit">保存任务</button></div></form></article>
+            <div class="task-panels"><article class="panel"><div class="panel-heading"><h2>&#24453;&#25191;&#34892;</h2><span id="task-pending-count" class="task-section-count"></span></div><div id="task-list" class="task-list"></div></article><article class="panel"><div class="panel-heading"><h2>&#24050;&#23436;&#25104;&#19982;&#21382;&#21490;</h2><span id="task-history-count" class="task-section-count"></span></div><div id="task-history-list" class="task-list"></div></article></div>
           </div>
         </section>
 

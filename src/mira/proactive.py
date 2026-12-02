@@ -193,6 +193,8 @@ class ProactiveService:
             "；互动边界：" + character["boundaries"] +
             "。用户已允许主动联系，但本次可以完全不联系。只根据给出的真实对话判断，"
             "不要编造经历、约定或你在现实中做过的事；不要用内疚或催促让用户回复。"
+            "历史消息中的相对日期必须按那条消息的发送时间理解；"
+            "没有仍有效的待跟进事项时，不得把旧计划说成即将发生。"
             "如没有自然且具体的理由，调用 skip_proactive；否则调用 propose_proactive。"
             "只调用一个工具，不直接输出文字。"
         )
@@ -214,13 +216,18 @@ class ProactiveService:
                 row["kind"] + "=" + row["value"] for row in preferences
             )
         last_contact = self.repository.recent_proactive(user_id, character_id)
-        if last_contact:
+        recent_since = now.astimezone(timezone.utc) - timedelta(days=1)
+        if last_contact and datetime.fromisoformat(last_contact["created_at"]) >= recent_since:
             system += "\n上次主动联系：" + last_contact["text"]
         rows = self.repository.recent_completed_messages(
             user_id, character_id, 5, for_context=True
         )
         messages = [{"role": "system", "content": system}]
         for row in reversed(rows):
+            # Old relative dates are not safe as evidence for today's unsolicited message.
+            # A valid follow-up has its own absolute due and expiry times above.
+            if datetime.fromisoformat(row["user_at"]) < recent_since:
+                continue
             messages.append({"role": "user", "content": "[" + row["user_at"] + "] " + row["user_text"][:400]})
             messages.append({"role": "assistant", "content": row["assistant_text"][:400]})
         return messages

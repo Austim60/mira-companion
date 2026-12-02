@@ -137,6 +137,41 @@ class ProactiveTests(unittest.TestCase):
             "SELECT status FROM follow_ups WHERE id=?", (follow_up["id"],)
         ).fetchone()[0], "asked")
 
+    def test_old_relative_date_is_not_daily_contact_evidence(self):
+        self.conversation.handle_message(MessageInput(
+            "user", "mira", "test", "interview", "我明天下午有个面试",
+            (self.now.replace(hour=16, minute=16) - timedelta(days=1)).isoformat(),
+        ))
+        check_time = self.now + timedelta(days=5)
+        self.repository.add_follow_up(
+            self.repository.latest_turn("user", "mira"), "面试结束后问问结果",
+            (self.now + timedelta(hours=1)).astimezone(timezone.utc).isoformat(),
+            (self.now + timedelta(days=2)).astimezone(timezone.utc).isoformat(),
+        )
+        self.proactive.clock = lambda: check_time
+        self.repository.set_proactive_enabled("user", "mira", True)
+
+        self.assertIsNone(self.repository.due_follow_up("user", "mira", check_time))
+        self.assertEqual(self.proactive.check("user", "mira", check_time), "sent")
+        self.assertNotIn("面试", str(self.provider.messages))
+        self.assertEqual(self.sent, ["今天过得怎么样？"])
+
+    def test_valid_follow_up_remains_available_after_source_ages(self):
+        self.repository.set_proactive_enabled("user", "mira", True)
+        turn = self.repository.latest_turn("user", "mira")
+        check_time = self.now + timedelta(days=5)
+        self.proactive.clock = lambda: check_time
+        follow_up = self.repository.add_follow_up(
+            turn, "问问面试结果", (check_time - timedelta(hours=1)).astimezone(timezone.utc).isoformat(),
+            (check_time + timedelta(days=1)).astimezone(timezone.utc).isoformat(),
+        )
+
+        self.assertEqual(self.proactive.check("user", "mira", check_time), "sent")
+        self.assertIn("问问面试结果", self.provider.messages[0]["content"])
+        self.assertEqual(self.repository.connection.execute(
+            "SELECT status FROM follow_ups WHERE id=?", (follow_up["id"],)
+        ).fetchone()[0], "asked")
+
     def test_cancel_during_generation_blocks_follow_up(self):
         self.repository.set_proactive_enabled("user", "mira", True)
         turn = self.repository.latest_turn("user", "mira")

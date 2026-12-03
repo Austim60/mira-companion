@@ -102,6 +102,32 @@ def migrate_memory(connection):
             error_code TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS character_profile_revisions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            character_id TEXT NOT NULL REFERENCES characters(character_id),
+            field TEXT NOT NULL CHECK(field IN ('personality','speaking_style','background')),
+            value TEXT NOT NULL,
+            source_turn_id TEXT NOT NULL REFERENCES turns(id),
+            evidence TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+            created_at TEXT NOT NULL,
+            UNIQUE(source_turn_id, field)
+        );
+        CREATE INDEX IF NOT EXISTS character_profile_revisions_scope
+            ON character_profile_revisions(user_id, character_id, active);
+        CREATE TRIGGER IF NOT EXISTS suppress_character_profile_source
+        AFTER INSERT ON memory_suppressions
+        BEGIN
+            UPDATE character_profile_revisions SET value='', evidence='', active=0
+            WHERE source_turn_id=NEW.turn_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS hide_context_memory_job
+        AFTER INSERT ON context_hidden_turns
+        BEGIN
+            UPDATE memory_jobs SET status='completed',retry_at=NULL,error_code=NULL
+            WHERE turn_id=NEW.turn_id AND status='pending';
+        END;
     """)
     connection.execute(
         "INSERT OR IGNORE INTO schema_migrations VALUES (7, ?)",
@@ -112,6 +138,15 @@ def migrate_memory(connection):
     connection.execute(
         "INSERT OR IGNORE INTO schema_migrations VALUES (8, ?)",
         (datetime.now(timezone.utc).isoformat(),),
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations VALUES (9, ?)",
+        (datetime.now(timezone.utc).isoformat(),),
+    )
+    connection.execute("UPDATE character_profile_revisions SET evidence='' WHERE evidence<>''")
+    connection.execute(
+        "UPDATE character_profile_revisions SET value='', active=0 "
+        "WHERE source_turn_id IN (SELECT turn_id FROM memory_suppressions)"
     )
     connection.execute(
         "INSERT OR IGNORE INTO memory_jobs (turn_id,queued_at) "
@@ -144,6 +179,7 @@ class MemoryRepository:
             "WHERE j.status='pending' AND j.queued_at<=? "
             "AND (j.retry_at IS NULL OR j.retry_at<=?) "
             "AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.turn_id=t.id) "
+            "AND NOT EXISTS (SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=t.id) "
             "ORDER BY t.sequence LIMIT ?",
             (cutoff, now, limit),
         ).fetchall()
@@ -164,11 +200,15 @@ class MemoryRepository:
         ).fetchone()
         return row[0]
 
-    def save_batch(self, turns, proposals, handoff=None):
+    def save_batch(self, turns, proposals, handoff=None, character_updates=()):
         now = datetime.now(timezone.utc).isoformat()
         scope = (turns[0]["user_id"], turns[0]["character_id"])
         turn_by_id = {row["turn_id"]: row for row in turns}
         with self.connection:
+            if any(self.connection.execute(
+                "SELECT 1 FROM context_hidden_turns WHERE turn_id=?", (turn_id,)
+            ).fetchone() for turn_id in turn_by_id):
+                raise MiraError("memory_source_hidden")
             for item in proposals:
                 source = turn_by_id[item["turn_id"]]
                 duplicate = self.connection.execute(
@@ -248,10 +288,66 @@ class MemoryRepository:
                     "expires_at=excluded.expires_at",
                     (*scope, latest["turn_id"], handoff["text"], handoff["expires_at"]),
                 )
+            for update in character_updates:
+                duplicate = self.connection.execute(
+                    "SELECT 1 FROM character_profile_revisions WHERE source_turn_id=? "
+                    "AND field=?",
+                    (update["turn_id"], update["field"]),
+                ).fetchone()
+                if duplicate:
+                    continue
+                self.connection.execute(
+                    "UPDATE character_profile_revisions SET active=0 "
+                    "WHERE user_id=? AND character_id=? AND field=? AND active=1",
+                    (*scope, update["field"]),
+                )
+                self.connection.execute(
+                    "INSERT INTO character_profile_revisions "
+                    "(id,user_id,character_id,field,value,source_turn_id,evidence,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (str(uuid4()), *scope, update["field"], update["value"],
+                     update["turn_id"], "", now),
+                )
             self.connection.executemany(
                 "UPDATE memory_jobs SET status='completed', error_code=NULL WHERE turn_id=?",
                 [(row["turn_id"],) for row in turns],
             )
+
+    def effective_character(self, character, user_id, character_id):
+        """Apply active, source-backed revisions for one user and character."""
+        result = dict(character)
+        rows = self.connection.execute(
+            "SELECT r.field,r.value FROM character_profile_revisions r "
+            "WHERE r.user_id=? AND r.character_id=? AND r.active=1 "
+            "AND NOT EXISTS (SELECT 1 FROM memory_suppressions s "
+            "WHERE s.turn_id=r.source_turn_id) ORDER BY r.created_at,r.rowid",
+            (user_id, character_id),
+        )
+        for row in rows:
+            result[row["field"]] = row["value"]
+        return result
+
+    def deactivate_character_revisions(self, user_id, character_id):
+        """Treat a manual role edit as the new baseline while retaining history."""
+        with self.connection:
+            self.connection.execute(
+                "UPDATE character_profile_revisions SET active=0 "
+                "WHERE user_id=? AND character_id=? AND active=1",
+                (user_id, character_id),
+            )
+
+    def character_revisions(self, user_id, character_id, limit=10):
+        """Show recent automatic changes and the user words supporting them."""
+        return [dict(row) for row in self.connection.execute(
+            "SELECT r.field,r.value,r.created_at,"
+            "CASE WHEN s.turn_id IS NOT NULL THEN 0 ELSE r.active END AS active, "
+            "CASE WHEN s.turn_id IS NOT NULL THEN '' ELSE COALESCE(m.text,'') END AS evidence "
+            "FROM character_profile_revisions r "
+            "LEFT JOIN memory_suppressions s ON s.turn_id=r.source_turn_id "
+            "LEFT JOIN messages m ON m.turn_id=r.source_turn_id AND m.role='user' "
+            "WHERE r.user_id=? AND r.character_id=? ORDER BY r.rowid DESC LIMIT ?",
+            (user_id, character_id, limit),
+        )]
 
     def save_explicit(self, turn, content, kind):
         """Save a direct user request in the active turn before the reply."""
@@ -418,9 +514,11 @@ class MemoryRepository:
 
     def source_texts(self, user_id, character_id, memory_id):
         return self.connection.execute(
-            "SELECT m.text,m.occurred_at FROM memory_sources s "
+            "SELECT CASE WHEN h.turn_id IS NOT NULL THEN s.evidence ELSE m.text END AS text, "
+            "m.occurred_at FROM memory_sources s "
             "JOIN turns t ON t.id=s.turn_id "
             "JOIN messages m ON m.turn_id=t.id AND m.role='user' "
+            "LEFT JOIN context_hidden_turns h ON h.turn_id=t.id "
             "WHERE s.memory_id=? AND t.user_id=? AND t.character_id=? "
             "AND NOT EXISTS (SELECT 1 FROM memory_suppressions x WHERE x.turn_id=t.id) "
             "ORDER BY t.sequence",
@@ -453,56 +551,111 @@ class MemoryRepository:
     def forget(self, user_id, character_id, memory_id):
         now = datetime.now(timezone.utc).isoformat()
         with self.connection:
-            item = self.get_item(user_id, character_id, memory_id)
-            if item is None or item["status"] == "forgotten":
-                raise MiraError("memory_not_found")
-            source_ids = [row[0] for row in self.connection.execute(
-                "SELECT turn_id FROM memory_sources WHERE memory_id=?", (memory_id,)
-            )]
-            self.connection.execute(
-                "UPDATE memory_items SET status='forgotten',version=version+1,updated_at=? "
-                "WHERE id=?", (now, memory_id),
-            )
-            self.connection.execute("DELETE FROM memory_views WHERE memory_id=?", (memory_id,))
-            self.connection.execute(
-                "UPDATE memory_edges SET active=0 WHERE from_id=? OR to_id=?",
-                (memory_id, memory_id),
-            )
-            for turn_id in source_ids:
+            return self._forget_one(user_id, character_id, memory_id, now)
+
+    def forget_many(self, user_id, character_id, memory_ids=None):
+        """Stop using selected or all scoped memories in one transaction."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connection:
+            visible_ids = [row["id"] for row in self.list_for_admin(user_id, character_id)]
+            if memory_ids is None:
+                ids = [row["id"] for row in self.connection.execute(
+                    "SELECT id FROM memory_items WHERE user_id=? AND character_id=? "
+                    "AND status<>'forgotten'", (user_id, character_id),
+                )]
+            else:
+                ids = list(dict.fromkeys(memory_ids))
+                visible = set(visible_ids)
+                if not ids or any(memory_id not in visible for memory_id in ids):
+                    raise MiraError("memory_not_found")
+            for memory_id in ids:
+                self._forget_one(user_id, character_id, memory_id, now)
+            if memory_ids is None:
                 self.connection.execute(
-                    "INSERT OR IGNORE INTO memory_suppressions VALUES (?,?)",
-                    (turn_id, now),
+                    "DELETE FROM memory_handoffs WHERE user_id=? AND character_id=?",
+                    (user_id, character_id),
                 )
+                pending = self.connection.execute(
+                    "SELECT j.turn_id FROM memory_jobs j JOIN turns t ON t.id=j.turn_id "
+                    "WHERE t.user_id=? AND t.character_id=? AND j.status='pending'",
+                    (user_id, character_id),
+                ).fetchall()
+                for row in pending:
+                    self._suppress_if_unused(row["turn_id"], user_id, character_id, now)
                 self.connection.execute(
-                    "UPDATE follow_ups SET status='cancelled',updated_at=? "
-                    "WHERE source_turn_id=? AND status='pending'",
-                    (now, turn_id),
+                    "UPDATE memory_jobs SET status='completed',retry_at=NULL,error_code=NULL "
+                    "WHERE status='pending' AND turn_id IN "
+                    "(SELECT id FROM turns WHERE user_id=? AND character_id=?)",
+                    (user_id, character_id),
                 )
-                self.connection.execute(
-                    "UPDATE scheduled_tasks SET status='cancelled',version=version+1,updated_at=? "
-                    "WHERE source_turn_id=? AND status='pending'",
-                    (now, turn_id),
-                )
+        return len(visible_ids) if memory_ids is None else len(ids)
+
+    def _suppress_if_unused(self, turn_id, user_id, character_id, now):
+        self.connection.execute(
+            "INSERT OR IGNORE INTO context_hidden_turns (turn_id,created_at) VALUES (?,?)",
+            (turn_id, now),
+        )
+        used = self.connection.execute(
+            "SELECT 1 FROM memory_sources s JOIN memory_items m ON m.id=s.memory_id "
+            "WHERE s.turn_id=? AND m.user_id=? AND m.character_id=? "
+            "AND m.status IN ('active','open','resolved','candidate','disputed') LIMIT 1",
+            (turn_id, user_id, character_id),
+        ).fetchone()
+        if not used:
             self.connection.execute(
-                "INSERT OR IGNORE INTO memory_suppressions (turn_id,created_at) "
-                "SELECT query_turn_id,? FROM memory_recall_logs "
-                "WHERE memory_id=? AND outcome='injected' AND query_turn_id IS NOT NULL",
-                (now, memory_id),
+                "INSERT OR IGNORE INTO memory_suppressions VALUES (?,?)",
+                (turn_id, now),
             )
+
+    def _forget_one(self, user_id, character_id, memory_id, now):
+        item = self.get_item(user_id, character_id, memory_id)
+        if item is None or item["status"] == "forgotten":
+            raise MiraError("memory_not_found")
+        source_ids = [row[0] for row in self.connection.execute(
+            "SELECT turn_id FROM memory_sources WHERE memory_id=?", (memory_id,)
+        )]
+        self.connection.execute(
+            "UPDATE memory_items SET status='forgotten',version=version+1,updated_at=? "
+            "WHERE id=?", (now, memory_id),
+        )
+        self.connection.execute("DELETE FROM memory_views WHERE memory_id=?", (memory_id,))
+        self.connection.execute(
+            "UPDATE memory_edges SET active=0 WHERE from_id=? OR to_id=?",
+            (memory_id, memory_id),
+        )
+        for turn_id in source_ids:
+            self._suppress_if_unused(turn_id, user_id, character_id, now)
             self.connection.execute(
                 "UPDATE follow_ups SET status='cancelled',updated_at=? "
-                "WHERE user_id=? AND character_id=? AND status='pending' "
-                "AND source_turn_id IN (SELECT query_turn_id FROM memory_recall_logs "
-                "WHERE memory_id=? AND outcome='injected')",
-                (now, user_id, character_id, memory_id),
+                "WHERE source_turn_id=? AND status='pending'",
+                (now, turn_id),
             )
             self.connection.execute(
-                "DELETE FROM memory_handoffs WHERE user_id=? AND character_id=? "
-                "AND source_turn_id IN "
-                "(SELECT turn_id FROM memory_sources WHERE memory_id=?)",
-                (user_id, character_id, memory_id),
+                "UPDATE scheduled_tasks SET status='cancelled',version=version+1,updated_at=? "
+                "WHERE source_turn_id=? AND status='pending'",
+                (now, turn_id),
             )
-            return item
+        recall_turns = self.connection.execute(
+            "SELECT query_turn_id FROM memory_recall_logs "
+            "WHERE memory_id=? AND outcome='injected' AND query_turn_id IS NOT NULL",
+            (memory_id,),
+        ).fetchall()
+        for row in recall_turns:
+            self._suppress_if_unused(row["query_turn_id"], user_id, character_id, now)
+        self.connection.execute(
+            "UPDATE follow_ups SET status='cancelled',updated_at=? "
+            "WHERE user_id=? AND character_id=? AND status='pending' "
+            "AND source_turn_id IN (SELECT query_turn_id FROM memory_recall_logs "
+            "WHERE memory_id=? AND outcome='injected')",
+            (now, user_id, character_id, memory_id),
+        )
+        self.connection.execute(
+            "DELETE FROM memory_handoffs WHERE user_id=? AND character_id=? "
+            "AND source_turn_id IN "
+            "(SELECT turn_id FROM memory_sources WHERE memory_id=?)",
+            (user_id, character_id, memory_id),
+        )
+        return item
 
     def suppress_turn(self, turn_id):
         now = datetime.now(timezone.utc).isoformat()
@@ -557,6 +710,11 @@ class MemoryRepository:
                  "updates", turn["turn_id"]),
             )
             self.connection.execute(
+                "INSERT OR IGNORE INTO context_hidden_turns (turn_id,created_at) "
+                "SELECT s.turn_id,? FROM memory_sources s WHERE s.memory_id=?",
+                (now, memory_id),
+            )
+            self.connection.execute(
                 "UPDATE follow_ups SET status='cancelled',updated_at=? "
                 "WHERE source_turn_id IN "
                 "(SELECT turn_id FROM memory_sources WHERE memory_id=?) "
@@ -574,6 +732,13 @@ class MemoryRepository:
             )
             self.connection.execute(
                 "INSERT OR IGNORE INTO memory_suppressions (turn_id,created_at) "
+                "SELECT query_turn_id,? FROM memory_recall_logs "
+                "WHERE memory_id=? AND outcome='injected' AND query_turn_id IS NOT NULL "
+                "AND query_turn_id<>?",
+                (now, memory_id, turn["turn_id"]),
+            )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO context_hidden_turns (turn_id,created_at) "
                 "SELECT query_turn_id,? FROM memory_recall_logs "
                 "WHERE memory_id=? AND outcome='injected' AND query_turn_id IS NOT NULL "
                 "AND query_turn_id<>?",

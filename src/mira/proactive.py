@@ -3,7 +3,8 @@
 import json
 from datetime import datetime, timedelta, timezone
 
-from .config import load_character
+from .config import format_character_card, load_character
+from .memory_storage import MemoryRepository
 from .models import MiraError
 from .memory import MemoryService
 
@@ -62,6 +63,9 @@ class ProactiveService:
         """Ask the model for a draft without changing contact or delivery state."""
         character = load_character(self.settings.character_path)
         self.repository.bind_character(character["character_id"], self.settings.character_path)
+        character = MemoryRepository(self.repository).effective_character(
+            character, user_id, character_id
+        )
         if character["character_id"] != character_id:
             raise MiraError("character_id_mismatch")
         if not self.repository.recent_completed_messages(user_id, character_id, 1):
@@ -85,6 +89,9 @@ class ProactiveService:
         now = now.astimezone()
         character = load_character(self.settings.character_path)
         self.repository.bind_character(character["character_id"], self.settings.character_path)
+        character = MemoryRepository(self.repository).effective_character(
+            character, user_id, character_id
+        )
         if character["character_id"] != character_id:
             raise MiraError("character_id_mismatch")
         window = self._window(now)
@@ -192,18 +199,19 @@ class ProactiveService:
 
     def _messages(self, character, user_id, character_id, now, follow_up=None):
         system = (
-            "你是虚拟角色，正在决定是否主动联系用户。当前时间：" + now.isoformat() +
+            "你是" + character["display_name"] + "，正在决定是否主动联系用户。当前时间：" + now.isoformat() +
             "。角色名称：" + character["display_name"] +
             "；性格：" + character["personality"] +
             "；表达习惯：" + character["speaking_style"] +
-            "；互动边界：" + character["boundaries"] +
+            "；相处原则：" + character["boundaries"] +
             "。用户已允许主动联系，但本次可以完全不联系。只根据给出的真实对话判断，"
-            "不要编造经历、约定或你在现实中做过的事；不要用内疚或催促让用户回复。"
+            "不要编造用户经历、共同约定或已执行的现实操作；不要用内疚或催促让用户回复。"
             "历史消息中的相对日期必须按那条消息的发送时间理解；"
             "没有仍有效的待跟进事项时，不得把旧计划说成即将发生。"
             "如没有自然且具体的理由，调用 skip_proactive；否则调用 propose_proactive。"
             "只调用一个工具，不直接输出文字。"
         )
+        system += format_character_card(character)
         if follow_up:
             system += ("\n当前优先判断有来源的待跟进事项：" + follow_up["topic"] +
                        "。用户原话：" + follow_up["source_text"][:500] +
@@ -224,7 +232,7 @@ class ProactiveService:
         last_contact = self.repository.recent_proactive(user_id, character_id)
         recent_since = now.astimezone(timezone.utc) - timedelta(days=1)
         if last_contact and datetime.fromisoformat(last_contact["created_at"]) >= recent_since:
-            system += "\n上次主动联系：" + last_contact["text"]
+            system += "\n上次主动联系时间：" + last_contact["created_at"]
         rows = self.repository.recent_completed_messages(
             user_id, character_id, 5, for_context=True
         )

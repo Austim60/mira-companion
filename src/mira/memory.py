@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 
+from .config import load_character
 from .memory_storage import MemoryRepository
 from .models import MiraError
 
@@ -74,8 +75,8 @@ class MemoryService:
             latest = self.repository.latest_completed_at(*scope)
             if latest and latest <= cutoff:
                 try:
-                    proposals, handoff = self._extract(turns)
-                    self.repository.save_batch(turns, proposals, handoff)
+                    proposals, handoff, character_updates = self._extract(turns)
+                    self.repository.save_batch(turns, proposals, handoff, character_updates)
                     processed = len(turns)
                 except (MiraError, ValueError, TypeError) as exc:
                     code = getattr(exc, "code", "invalid_memory_response")
@@ -103,6 +104,9 @@ class MemoryService:
              "text": row["text"][:1000]}
             for row in turns
         ]
+        character = self.repository.effective_character(
+            load_character(self.settings.character_path), *scope
+        )
         instructions = (
             "你是 Mira 的记忆候选提取器。只从给出的用户原话提取，不把助手说法当成用户事实。"
             "每条原话都要有一条或多条候选；普通闲聊可标为 daily_fragment。"
@@ -119,11 +123,21 @@ class MemoryService:
             '"handoff":"当前未完的话题或空字符串"}。'
             "fact_key 只给可变的同一属性或计划状态，不要用通用键；"
             "重要性根据用户证据，不因私密或语气强烈自行提高。"
+            "若本批用户原话明确改变角色的性格、表达习惯或背景，可另给"
+            "character_updates；一般心情和单次闲聊不改变角色。"
+            "每项是字段的完整新值，须给本批 turn_id 与该用户原话的连续 evidence。"
+            "仅能改 personality、speaking_style、background；不改身份、边界或用户事实。"
+            "背景中的经历只记录用户明确提出的设定，不把用户的现实经历移给角色。"
+            '格式："character_updates":[{"turn_id":"...","field":"personality|'
+            'speaking_style|background","value":"...","evidence":"用户原话片段"}]。'
         )
         answer = self._model_reply([
             {"role": "system", "content": instructions},
             {"role": "user", "content": json.dumps(
-                {"messages": source, "existing": existing}, ensure_ascii=False)},
+                {"messages": source, "existing": existing,
+                 "character": {key: character[key] for key in
+                               ("personality", "speaking_style", "background")}},
+                ensure_ascii=False)},
         ], "extract", *scope, turns[0]["turn_id"])
         data = self._json_reply(answer)
         items = data.get("items")
@@ -195,7 +209,29 @@ class MemoryService:
             expiry = (self.clock().astimezone(timezone.utc) +
                       timedelta(days=1)).isoformat()
             handoff = {"text": handoff_text.strip(), "expires_at": expiry}
-        return proposals, handoff
+        raw_updates = data.get("character_updates", [])
+        if not isinstance(raw_updates, list):
+            raw_updates = []
+        character_updates = []
+        for update in raw_updates[:2]:
+            if not isinstance(update, dict):
+                continue
+            field = update.get("field")
+            value = update.get("value")
+            turn_id = update.get("turn_id")
+            evidence = update.get("evidence")
+            if (not isinstance(field, str) or
+                field not in {"personality", "speaking_style", "background"} or
+                not isinstance(turn_id, str) or turn_id not in source_by_id or
+                not isinstance(value, str) or not 0 < len(value.strip()) <= 2000 or
+                not isinstance(evidence, str) or not evidence or
+                evidence not in source_by_id[turn_id]["text"] or
+                any(item["field"] == field for item in character_updates)):
+                continue
+            if value.strip() != character[field]:
+                character_updates.append({"turn_id": turn_id, "field": field,
+                                          "value": value.strip(), "evidence": evidence})
+        return proposals, handoff, character_updates
 
     def _consolidate(self, item):
         recent_cutoff = (self.clock().astimezone(timezone.utc) -

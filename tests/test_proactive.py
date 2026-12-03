@@ -114,14 +114,28 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(self.proactive.check("user", "mira", self.now), "stopped")
         self.assertEqual(self.sent, [])
 
-    def test_next_chat_knows_what_was_sent(self):
+    def test_next_chat_tracks_contact_without_reusing_sent_text(self):
         self.repository.set_proactive_enabled("user", "mira", True)
         self.assertEqual(self.proactive.check("user", "mira", self.now), "sent")
         self.conversation.handle_message(MessageInput(
             "user", "mira", "test", "reply", "刚看到你的消息",
             (self.now + timedelta(hours=1)).isoformat(),
         ))
-        self.assertIn("今天过得怎么样？", self.conversation.provider.messages[0]["content"])
+        system = self.conversation.provider.messages[0]["content"]
+        self.assertIn("上次主动联系时间", system)
+        self.assertNotIn("今天过得怎么样？", system)
+
+    def test_proactive_decision_does_not_reuse_prior_sent_text(self):
+        self.repository.reserve_opportunity(
+            "user", "mira", "prior", now=self.now - timedelta(hours=1)
+        )
+        self.repository.finish_opportunity(
+            "user", "mira", "prior", "sent", text="昨天的面试别紧张"
+        )
+        character = self.conversation.prepare()
+        messages = self.proactive._messages(character, "user", "mira", self.now)
+        self.assertIn("上次主动联系时间", messages[0]["content"])
+        self.assertNotIn("面试", messages[0]["content"])
 
     def test_due_follow_up_is_used_and_marked_asked(self):
         self.repository.set_proactive_enabled("user", "mira", True)

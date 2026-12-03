@@ -6,6 +6,18 @@ from pathlib import Path
 from .models import MiraError
 
 
+CHARACTER_DETAIL_FIELDS = (
+    ('appearance', '外在印象'),
+    ('history', '成长与过往'),
+    ('motivation', '核心动机'),
+    ('traits', '性格张力'),
+    ('interests', '兴趣与习惯'),
+    ('relationship', '关系起点与距离'),
+    ('emotional_style', '情绪表达与分歧'),
+    ('experience_rules', '经历与成长规则'),
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     base_url: str
@@ -18,6 +30,7 @@ class Settings:
     history_turns: int = 10
     char_budget: int = 12000
     temperature: float = 0.8
+    web_search_api_key: str = ""
 
 
 def load_settings(root=None, require_model=True):
@@ -51,7 +64,8 @@ def load_settings(root=None, require_model=True):
             str(character_path if character_path.is_absolute() else root / character_path),
             float(get('TIMEOUT_SECONDS', '60')), int(get('MAX_OUTPUT_TOKENS', '512')),
             int(get('HISTORY_TURNS', '10')), int(get('CONTEXT_CHAR_BUDGET', '12000')),
-            float(get('TEMPERATURE', '0.8')))
+            float(get('TEMPERATURE', '0.8')),
+            get('WEB_SEARCH_API_KEY'))
     except ValueError as exc:
         raise MiraError('invalid_settings') from exc
     if ((require_model and not all((result.base_url, result.api_key, result.model))) or
@@ -68,6 +82,29 @@ def load_character(path):
         keys = ('character_id', 'display_name', 'personality', 'speaking_style', 'background', 'boundaries')
         if not isinstance(data, dict) or any(not isinstance(data.get(k), str) or not data[k].strip() for k in keys):
             raise ValueError('missing character fields')
+        if any(not isinstance(data.get(key, ''), str) or len(data.get(key, '')) > 2000
+               for key, _ in CHARACTER_DETAIL_FIELDS):
+            raise ValueError('invalid character detail')
+        card = data.get('character_card', '')
+        if not isinstance(card, str) or len(card) > 4000:
+            raise ValueError('invalid character card')
         return data
     except (OSError, ValueError) as exc:
         raise MiraError('invalid_character') from exc
+
+
+def format_character_card(character):
+    """Add character details while keeping user facts and real actions grounded."""
+    details = [label + '：' + character[key].strip()
+               for key, label in CHARACTER_DETAIL_FIELDS if character.get(key, '').strip()]
+    if character.get('character_card', '').strip():
+        details.append('补充设定：' + character['character_card'].strip())
+    if not details:
+        return ''
+    return ('\n人物细节（遵守用户明确偏好与相处原则；与当前背景冲突时以当前背景为准）：\n' +
+            '\n'.join(details) +
+            '\n表达原则：以第一人称自然交流，不主动解释人物设定。'
+            '人物细节只在相关话题自然出现，不把年龄、职业和经历逐项介绍。'
+            '可以依据背景讲述自己的生活，保持前后连贯；用户经历、共同经历和现实操作'
+            '只依据对话来源或实际工具结果。用户说只想聊两句、不要建议时，'
+            '先给一两句回应，不连续追问；其他时候也不要每轮都以问句结尾。')

@@ -52,6 +52,11 @@ class ConversationRepository:
                     text TEXT NOT NULL, occurred_at TEXT NOT NULL,
                     created_at TEXT NOT NULL, UNIQUE(turn_id, role)
                 );
+                CREATE TABLE IF NOT EXISTS context_hidden_turns (
+                    turn_id TEXT PRIMARY KEY REFERENCES turns(id),
+                    raw_deleted INTEGER NOT NULL DEFAULT 0 CHECK(raw_deleted IN (0,1)),
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS model_calls (
                     id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id),
                     attempt INTEGER NOT NULL, provider TEXT NOT NULL,
@@ -59,6 +64,37 @@ class ConversationRepository:
                     input_tokens INTEGER, output_tokens INTEGER,
                     error_code TEXT, created_at TEXT NOT NULL,
                     UNIQUE(turn_id, attempt)
+                );
+                CREATE TABLE IF NOT EXISTS task_runs (
+                    turn_id TEXT PRIMARY KEY REFERENCES turns(id),
+                    status TEXT NOT NULL CHECK(status IN ('running','waiting','completed','failed')),
+                    messages_json TEXT NOT NULL, todo_json TEXT NOT NULL DEFAULT '[]',
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS task_tool_calls (
+                    turn_id TEXT NOT NULL REFERENCES turns(id),
+                    call_id TEXT NOT NULL, name TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','completed')),
+                    result_json TEXT, created_at TEXT NOT NULL,
+                    PRIMARY KEY(turn_id, call_id)
+                );
+                CREATE TABLE IF NOT EXISTS task_artifacts (
+                    id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id),
+                    filename TEXT NOT NULL, path TEXT NOT NULL, media_type TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS task_outbound (
+                    turn_id TEXT NOT NULL REFERENCES turns(id),
+                    part TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','sending','submitted','unknown')),
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY(turn_id, part)
+                );
+                CREATE TABLE IF NOT EXISTS task_control_messages (
+                    source TEXT NOT NULL, source_message_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL REFERENCES turns(id), created_at TEXT NOT NULL,
+                    PRIMARY KEY(source, source_message_id)
                 );
                 CREATE INDEX IF NOT EXISTS turns_scope_sequence
                     ON turns(user_id, character_id, sequence);
@@ -152,6 +188,13 @@ class ConversationRepository:
             task_columns = {row[1] for row in self.connection.execute(
                 "PRAGMA table_info(scheduled_tasks)"
             )}
+            run_columns = {row[1] for row in self.connection.execute(
+                "PRAGMA table_info(task_runs)"
+            )}
+            if "cancel_requested" not in run_columns:
+                self.connection.execute(
+                    "ALTER TABLE task_runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0"
+                )
             if "origin" not in task_columns:
                 self.connection.execute(
                     "ALTER TABLE scheduled_tasks ADD COLUMN origin TEXT NOT NULL DEFAULT 'user_request'"
@@ -193,6 +236,9 @@ class ConversationRepository:
                 "INSERT OR IGNORE INTO schema_migrations VALUES (7, ?)", (utc_now(),)
             )
             migrate_memory(self.connection)
+            self.connection.execute(
+                "INSERT OR IGNORE INTO schema_migrations VALUES (10, ?)", (utc_now(),)
+            )
 
     def bind_character(self, character_id, config_path):
         existing = self.connection.execute("SELECT character_id FROM characters").fetchall()
@@ -207,11 +253,26 @@ class ConversationRepository:
     def recover_pending(self):
         with self.connection:
             self.connection.execute(
+                "UPDATE task_outbound SET status='unknown',updated_at=? "
+                "WHERE status='sending'", (utc_now(),)
+            )
+            self.connection.execute(
+                "UPDATE task_runs SET status='failed',updated_at=? WHERE status='running' "
+                "AND turn_id IN (SELECT turn_id FROM task_tool_calls WHERE status='pending')",
+                (utc_now(),)
+            )
+            self.connection.execute(
+                "UPDATE task_runs SET status='waiting',updated_at=? WHERE status='running' "
+                "AND turn_id IN (SELECT id FROM turns WHERE status='pending')",
+                (utc_now(),)
+            )
+            self.connection.execute(
                 "DELETE FROM scheduled_task_runs WHERE status IN ('claimed','generating')"
             )
             self.connection.execute(
                 "DELETE FROM scheduled_tasks WHERE status='pending' AND source_turn_id IN "
-                "(SELECT id FROM turns WHERE status='pending')"
+                "(SELECT id FROM turns WHERE status='pending' AND id NOT IN "
+                "(SELECT turn_id FROM task_runs WHERE status='waiting'))"
             )
             self.connection.execute(
                 "UPDATE scheduled_task_runs SET status='unknown',error_code='delivery_unknown',updated_at=? "
@@ -225,15 +286,23 @@ class ConversationRepository:
             )
             self.connection.execute(
                 "DELETE FROM follow_ups WHERE status='pending' AND source_turn_id IN "
-                "(SELECT id FROM turns WHERE status='pending')"
+                "(SELECT id FROM turns WHERE status='pending' AND id NOT IN "
+                "(SELECT turn_id FROM task_runs WHERE status='waiting'))"
             )
             self.connection.execute(
                 "UPDATE model_calls SET status='failed', error_code='interrupted' "
                 "WHERE status='pending'"
             )
             self.connection.execute(
+                "UPDATE turns SET status='failed',error_code='tool_result_unknown',updated_at=? "
+                "WHERE status='pending' AND id IN "
+                "(SELECT turn_id FROM task_runs WHERE status='failed')",
+                (utc_now(),)
+            )
+            self.connection.execute(
                 "UPDATE turns SET status='failed', error_code='interrupted', updated_at=? "
-                "WHERE status='pending'", (utc_now(),)
+                "WHERE status='pending' AND id NOT IN "
+                "(SELECT turn_id FROM task_runs WHERE status='waiting')", (utc_now(),)
             )
             self.connection.execute(
                 "UPDATE follow_ups SET status='uncertain', updated_at=? WHERE id IN "
@@ -257,6 +326,11 @@ class ConversationRepository:
                 "AND source=? AND source_message_id=?", key
             ).fetchone()
             if existing:
+                if self.connection.execute(
+                    "SELECT 1 FROM context_hidden_turns WHERE turn_id=? AND raw_deleted=1",
+                    (existing["id"],),
+                ).fetchone():
+                    raise MiraError("raw_history_deleted")
                 original = self.user_message(existing["id"])
                 if original["text"] != message.text:
                     raise MiraError("message_conflict")
@@ -276,6 +350,22 @@ class ConversationRepository:
 
     def get_turn(self, turn_id):
         return self.connection.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+
+    def waiting_task_turns(self, user_id, character_id, source_prefix):
+        return self.connection.execute(
+            "SELECT t.* FROM turns t JOIN task_runs r ON r.turn_id=t.id "
+            "WHERE t.user_id=? AND t.character_id=? AND t.source LIKE ? "
+            "AND t.status='pending' AND r.status='waiting' ORDER BY t.sequence",
+            (user_id, character_id, source_prefix + "%"),
+        ).fetchall()
+
+    def pending_outbound_turns(self, user_id, character_id, source_prefix):
+        return self.connection.execute(
+            "SELECT DISTINCT t.* FROM turns t JOIN task_outbound o ON o.turn_id=t.id "
+            "WHERE t.user_id=? AND t.character_id=? AND t.source LIKE ? "
+            "AND t.status='completed' AND o.status='pending' ORDER BY t.sequence",
+            (user_id, character_id, source_prefix + "%"),
+        ).fetchall()
 
     def find_turn_by_source(self, user_id, character_id, source, source_message_id):
         return self.connection.execute(
@@ -297,7 +387,9 @@ class ConversationRepository:
     def latest_turn(self, user_id, character_id):
         return self.connection.execute(
             "SELECT * FROM turns WHERE user_id=? AND character_id=? "
-            "AND source<>'admin' ORDER BY sequence DESC LIMIT 1", (user_id, character_id)
+            "AND source<>'admin' AND NOT EXISTS "
+            "(SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=turns.id AND h.raw_deleted=1) "
+            "ORDER BY sequence DESC LIMIT 1", (user_id, character_id)
         ).fetchone()
 
     def set_preference(self, user_id, character_id, kind, key, value, source):
@@ -491,8 +583,10 @@ class ConversationRepository:
             "FROM turns t JOIN messages u ON u.turn_id=t.id AND u.role='user' "
             "JOIN messages a ON a.turn_id=t.id AND a.role='assistant' "
             "WHERE t.user_id=? AND t.character_id=? AND t.status='completed' "
-            "AND t.source<>'admin' "
+            "AND t.source<>'admin' AND NOT EXISTS "
+            "(SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=t.id AND h.raw_deleted=1) "
             + ("AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.turn_id=t.id) "
+               "AND NOT EXISTS (SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=t.id) "
                if for_context else "") +
             "ORDER BY t.sequence DESC LIMIT ?",
             (user_id, character_id, limit),
@@ -576,6 +670,7 @@ class ConversationRepository:
             "WHERE t.user_id=? AND t.character_id=? AND t.sequence<? "
             "AND t.status='completed' AND t.source<>'admin' "
             "AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.turn_id=t.id) "
+            "AND NOT EXISTS (SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=t.id) "
             "ORDER BY t.sequence DESC LIMIT ?",
             (turn["user_id"], turn["character_id"], turn["sequence"], limit),
         ).fetchall()
@@ -587,7 +682,8 @@ class ConversationRepository:
         total = self.connection.execute(
             "SELECT COUNT(*) FROM turns t WHERE user_id=? AND character_id=? "
             "AND sequence<? AND source<>'admin' AND NOT EXISTS "
-            "(SELECT 1 FROM memory_suppressions s WHERE s.turn_id=t.id)",
+            "(SELECT 1 FROM memory_suppressions s WHERE s.turn_id=t.id) "
+            "AND NOT EXISTS (SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=t.id)",
             scope,
         ).fetchone()[0]
         rows = self.connection.execute(
@@ -596,9 +692,66 @@ class ConversationRepository:
             "WHERE t.user_id=? AND t.character_id=? AND t.sequence<? "
             "AND t.source<>'admin' "
             "AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.turn_id=t.id) "
+            "AND NOT EXISTS (SELECT 1 FROM context_hidden_turns h WHERE h.turn_id=t.id) "
             "ORDER BY t.sequence DESC LIMIT ?", (*scope, limit),
         ).fetchall()
         return total, list(reversed(rows))
+
+    def delete_raw_history(self, user_id, character_id, turn_ids=None):
+        """Remove selected raw dialogue while retaining separate long-term memories."""
+        with self.connection:
+            if self.connection.execute(
+                "SELECT 1 FROM turns WHERE user_id=? AND character_id=? "
+                "AND status='pending' LIMIT 1", (user_id, character_id)
+            ).fetchone():
+                raise MiraError("raw_history_busy")
+            rows = self.connection.execute(
+                "SELECT t.id FROM turns t WHERE t.user_id=? AND t.character_id=? "
+                "AND t.source<>'admin' AND EXISTS "
+                "(SELECT 1 FROM messages m WHERE m.turn_id=t.id AND m.role='user') "
+                "AND NOT EXISTS (SELECT 1 FROM context_hidden_turns h "
+                "WHERE h.turn_id=t.id AND h.raw_deleted=1)",
+                (user_id, character_id),
+            ).fetchall()
+            available = {row["id"] for row in rows}
+            selected = list(dict.fromkeys(turn_ids)) if turn_ids is not None else list(available)
+            if any(turn_id not in available for turn_id in selected):
+                raise MiraError("raw_history_not_found")
+            if not selected:
+                return 0
+            now = utc_now()
+            self.connection.executemany(
+                "INSERT INTO context_hidden_turns (turn_id,raw_deleted,created_at) "
+                "VALUES (?,1,?) ON CONFLICT(turn_id) DO UPDATE SET raw_deleted=1",
+                [(turn_id, now) for turn_id in selected],
+            )
+            self.connection.executemany(
+                "UPDATE messages SET text='' WHERE turn_id=?", [(turn_id,) for turn_id in selected]
+            )
+            self.connection.executemany(
+                "UPDATE memory_jobs SET status='completed',retry_at=NULL,error_code=NULL "
+                "WHERE turn_id=?", [(turn_id,) for turn_id in selected],
+            )
+            self.connection.executemany(
+                "DELETE FROM memory_handoffs WHERE source_turn_id=?",
+                [(turn_id,) for turn_id in selected],
+            )
+            self.connection.executemany(
+                "DELETE FROM task_outbound WHERE turn_id=?", [(turn_id,) for turn_id in selected]
+            )
+            scope = (user_id, character_id)
+            self.connection.execute(
+                "UPDATE task_runs SET messages_json='[]',todo_json='[]' WHERE turn_id IN "
+                "(SELECT id FROM turns WHERE user_id=? AND character_id=? AND status<>'pending')",
+                scope,
+            )
+            self.connection.execute(
+                "UPDATE task_tool_calls SET result_json=CASE WHEN result_json IS NULL "
+                "THEN NULL ELSE '{}' END WHERE turn_id IN "
+                "(SELECT id FROM turns WHERE user_id=? AND character_id=? AND status<>'pending')",
+                scope,
+            )
+            return len(selected)
 
     def begin_attempt(self, turn_id, provider, model):
         with self.connection:
@@ -679,7 +832,11 @@ class ConversationRepository:
     def start_retry(self, turn_id, user_id, character_id):
         with self.connection:
             latest = self.latest_turn(user_id, character_id)
-            if not latest or latest["id"] != turn_id or latest["status"] != "failed":
+            snapshot = self.connection.execute(
+                "SELECT messages_json FROM task_runs WHERE turn_id=?", (turn_id,)
+            ).fetchone()
+            if (not latest or latest["id"] != turn_id or latest["status"] != "failed" or
+                (snapshot and snapshot["messages_json"] == "[]")):
                 raise MiraError("retry_not_allowed")
             self.connection.execute(
                 "UPDATE turns SET status='pending', error_code=NULL, updated_at=? WHERE id=?",

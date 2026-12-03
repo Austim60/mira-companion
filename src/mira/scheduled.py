@@ -5,9 +5,10 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import load_character
+from .config import format_character_card, load_character
 from .models import MiraError
 from .memory import MemoryService
+from .memory_storage import MemoryRepository
 from .storage import utc_now
 
 
@@ -362,6 +363,9 @@ class ScheduledTaskService:
         if self.provider is None:
             raise MiraError("model_not_configured")
         character = load_character(self.settings.character_path)
+        character = MemoryRepository(self.repository).effective_character(
+            character, task["user_id"], task["character_id"]
+        )
         source = "管理端明确设置"
         if task["source_turn_id"]:
             row = self.repository.user_message(task["source_turn_id"])
@@ -373,6 +377,7 @@ class ScheduledTaskService:
                   "原定时间是" + task["local_at"] + "。只生成一条不超过300字的可发送文字；"
                   "不要重新解释原话里的相对日期，不要改时间，不要声称做了现实操作。"
                   "任务目标：" + task["instruction"] + "。创建来源：" + source)
+        system += format_character_card(character)
         if prefs:
             system += "。当前偏好：" + "；".join(row["kind"] + "=" + row["value"] for row in prefs)
         memories = MemoryService(self.settings, self.repository, self.provider, self.clock).recall(

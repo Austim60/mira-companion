@@ -1,29 +1,45 @@
 """Channel-independent orchestration of one conversation turn."""
 
 import json
+import re
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from .config import load_character
-from .context import build_context, local_time
-from .model_tools import CHAT_TOOLS, QQ_QUOTE_TOOL
+from .context import build_context
+from .conversation_tools import build_conversation_registry
 from .memory import MemoryService
 from .models import ConversationResult, MiraError
 from .scheduled import ScheduledTaskService
+from .task_state import TaskStateStore
+
+
+FILE_REQUEST = re.compile(
+    r"(?:生成|制作|创建|输出|导出|发送|发给我).{0,20}(?:文件|文档|PDF|DOCX|Markdown|TXT)",
+    re.IGNORECASE,
+)
+FILE_FORMAT = re.compile(r"\b(?:PDF|DOCX|Markdown|TXT)\b|(?:\.md|\.txt)", re.IGNORECASE)
 
 
 class ConversationService:
     """Persist input before generation and expose explicit failure and retry states."""
 
-    def __init__(self, settings, repository, provider):
+    def __init__(self, settings, repository, provider, on_progress=None):
         self.settings = settings
         self.repository = repository
         self.provider = provider
+        self.on_progress = on_progress
         self.memory = MemoryService(settings, repository, provider)
+        self.task_state = TaskStateStore(repository)
+        self.tools = build_conversation_registry(self)
 
-    def _character(self):
+    def _character(self, user_id=None):
         character = load_character(self.settings.character_path)
         self.repository.bind_character(character["character_id"], self.settings.character_path)
+        if user_id is not None:
+            character = self.memory.repository.effective_character(
+                character, user_id, character["character_id"]
+            )
         return character
 
     def recover(self):
@@ -49,7 +65,7 @@ class ConversationService:
             raise MiraError("invalid_message") from exc
         if when.tzinfo is None or when.utcoffset() is None:
             raise MiraError("invalid_message")
-        character = self.prepare()
+        character = self._character(message.user_id)
         if message.character_id != character["character_id"]:
             raise MiraError("character_id_mismatch")
         try:
@@ -64,13 +80,15 @@ class ConversationService:
             raise MiraError("storage_error") from exc
 
     def retry_turn(self, turn_id, user_id, character_id):
-        character = self.prepare()
+        character = self._character(user_id)
         if character_id != character["character_id"]:
             raise MiraError("character_id_mismatch")
+        self.task_state.assert_retry_safe(turn_id)
         try:
             turn = self.repository.start_retry(turn_id, user_id, character_id)
         except sqlite3.Error as exc:
             raise MiraError("storage_error") from exc
+        self.task_state.reset_for_retry(turn_id)
         try:
             return self._generate(turn, character)
         except sqlite3.Error as exc:
@@ -81,6 +99,21 @@ class ConversationService:
             return self.repository.latest_turn(user_id, character_id)
         except sqlite3.Error as exc:
             raise MiraError("storage_error") from exc
+
+    def resume_turn(self, turn_id, user_id, character_id):
+        """Continue a safely interrupted task from its saved model context."""
+        character = self._character(user_id)
+        turn = self.repository.get_turn(turn_id)
+        state = self.task_state.load(turn_id)
+        if (turn is None or turn["user_id"] != user_id or
+            turn["character_id"] != character_id or
+            turn["status"] != "pending" or state is None or
+            state["status"] != "waiting"):
+            raise MiraError("resume_not_allowed")
+        if self.task_state.has_unknown_tool_call(turn_id):
+            raise MiraError("tool_result_unknown")
+        self.task_state.set_status(turn_id, "running")
+        return self._generate(turn, character)
 
     def list_preferences(self, user_id, character_id):
         self._check_character_id(character_id)
@@ -129,203 +162,17 @@ class ConversationService:
 
     def _result(self, turn):
         text = None
+        artifacts = ()
         if turn["status"] == "completed":
             text = self.repository.assistant_message(turn["id"])["text"]
+            artifacts = tuple(row["path"] for row in self.task_state.artifacts(turn["id"])
+                              if self.task_state.valid_artifact(turn["id"], row["id"]))
         return ConversationResult(turn["id"], turn["status"], text,
-                                  turn["error_code"], turn["status"] == "failed")
+                                  turn["error_code"], turn["status"] == "failed",
+                                  artifacts=artifacts)
 
     def _execute_tool(self, turn, call):
-        try:
-            arguments = json.loads(call["function"]["arguments"])
-            if not isinstance(arguments, dict):
-                raise MiraError("invalid_tool_arguments")
-            name = call["function"]["name"]
-            if name == "create_scheduled_task":
-                if (set(arguments) - {"origin", "kind", "instruction", "run_at", "fixed_text",
-                                     "recurrence", "missed_policy", "timezone_name"} or
-                    not all(isinstance(arguments.get(key), str) for key in
-                            ("origin", "kind", "instruction", "run_at"))):
-                    raise MiraError("invalid_tool_arguments")
-                task = ScheduledTaskService(self.settings, self.repository).create(
-                    turn["user_id"], turn["character_id"], arguments["kind"],
-                    arguments["instruction"], arguments["run_at"],
-                    arguments.get("fixed_text"), source_turn=turn,
-                    origin=arguments["origin"],
-                    recurrence=arguments.get("recurrence", "once"),
-                    missed_policy=arguments.get("missed_policy"),
-                    timezone_name=arguments.get("timezone_name"),
-                )
-                return {"saved": True, "id": task["id"], "kind": task["kind"],
-                        "run_at": task["local_at"], "instruction": task["instruction"],
-                        "recurrence": task["recurrence"], "missed_policy": task["missed_policy"]}
-            if name == "list_scheduled_tasks":
-                if arguments:
-                    raise MiraError("invalid_tool_arguments")
-                rows = ScheduledTaskService(self.settings, self.repository).list(
-                    turn["user_id"], turn["character_id"])
-                return {"tasks": [{"id": row["id"], "kind": row["kind"],
-                                    "recurrence": row["recurrence"],
-                                    "missed_policy": row["missed_policy"],
-                                    "run_at": row["local_at"], "status": row["status"],
-                                    "instruction": row["instruction"]} for row in rows[:20]]}
-            if name == "cancel_scheduled_task":
-                if set(arguments) != {"id"} or not isinstance(arguments["id"], str):
-                    raise MiraError("invalid_tool_arguments")
-                ScheduledTaskService(self.settings, self.repository).cancel(
-                    turn["user_id"], turn["character_id"], arguments["id"])
-                return {"cancelled": True, "id": arguments["id"]}
-            if name == "quote_current_message":
-                if arguments or not turn["source"].startswith("qq:"):
-                    raise MiraError("invalid_tool_arguments")
-                return {"quote_current_message": True}
-            if name == "list_memories":
-                if set(arguments) - {"query"} or not isinstance(arguments.get("query", ""), str):
-                    raise MiraError("invalid_tool_arguments")
-                return {"memories": self.memory.list_memories(
-                    turn["user_id"], turn["character_id"], arguments.get("query")
-                )}
-            if name == "get_memory_source":
-                if set(arguments) != {"id"} or not isinstance(arguments["id"], str):
-                    raise MiraError("invalid_tool_arguments")
-                return {"sources": self.memory.source(
-                    turn["user_id"], turn["character_id"], arguments["id"]
-                )}
-            if name == "remember_memory":
-                if (set(arguments) != {"content", "kind"} or
-                    not isinstance(arguments["content"], str) or
-                    not isinstance(arguments["kind"], str)):
-                    raise MiraError("invalid_tool_arguments")
-                memory_id = self.memory.remember(turn, arguments["content"], arguments["kind"])
-                return {"saved": True, "id": memory_id}
-            if name == "correct_memory":
-                if (set(arguments) != {"id", "content"} or
-                    any(not isinstance(value, str) for value in arguments.values())):
-                    raise MiraError("invalid_tool_arguments")
-                memory_id = self.memory.correct(
-                    turn["user_id"], turn["character_id"], arguments["id"],
-                    turn["id"], arguments["content"],
-                )
-                return {"corrected": True, "id": memory_id}
-            if name == "forget_memory":
-                if set(arguments) != {"id"} or not isinstance(arguments["id"], str):
-                    raise MiraError("invalid_tool_arguments")
-                self.memory.forget(turn["user_id"], turn["character_id"],
-                                   arguments["id"], turn["id"])
-                return {"forgotten": True}
-            if name == "get_recent_user_messages":
-                if arguments:
-                    raise MiraError("invalid_tool_arguments")
-                total, rows = self.repository.user_messages_before(turn, 20)
-                return {"total": total, "older_count": total - len(rows),
-                        "covers_all_saved_messages_in_current_database": total == len(rows),
-                        "messages": [
-                    {"occurred_at": local_time(row["occurred_at"]),
-                     "text": row["text"][:500], "truncated": len(row["text"]) > 500}
-                    for row in rows
-                ]}
-            if name == "list_preferences":
-                if arguments:
-                    raise MiraError("invalid_tool_arguments")
-                return {"preferences": [
-                    {"position": position, "kind": row["kind"],
-                     "key": row["preference_key"], "value": row["value"]}
-                    for position, row in enumerate(
-                        self.repository.list_preferences(turn["user_id"], turn["character_id"]), 1
-                    )
-                ]}
-            if name == "set_preference":
-                if set(arguments) - {"kind", "value", "key"}:
-                    raise MiraError("invalid_tool_arguments")
-                kind, value, key = arguments.get("kind"), arguments.get("value"), arguments.get("key")
-                if (not isinstance(kind, str) or not isinstance(value, str) or
-                    (key is not None and not isinstance(key, str)) or
-                    (kind == "correction") != (key is not None)):
-                    raise MiraError("invalid_tool_arguments")
-                row = self.set_preference(turn["user_id"], turn["character_id"],
-                                          kind, value, key, source="model:" + turn["id"])
-                return {"saved": True, "kind": row["kind"], "value": row["value"]}
-            if name == "remove_preference":
-                if (set(arguments) != {"position"} or type(arguments["position"]) is not int or
-                    arguments["position"] < 1):
-                    raise MiraError("invalid_tool_arguments")
-                removed = self.repository.remove_preference_at(
-                    turn["user_id"], turn["character_id"], arguments["position"]
-                )
-                return {"removed": True, "position": arguments["position"],
-                        "kind": removed["kind"], "value": removed["value"]}
-            if name == "pause_contact":
-                if set(arguments) != {"period"} or arguments["period"] not in {
-                    "today", "this_week", "indefinite"
-                }:
-                    raise MiraError("invalid_tool_arguments")
-                period = arguments["period"]
-                paused_until = None
-                if period != "indefinite":
-                    now = datetime.now().astimezone()
-                    days = 1 if period == "today" else 7 - now.weekday()
-                    end = (now + timedelta(days=days)).replace(
-                        hour=0, minute=0, second=0, microsecond=0
-                    )
-                    paused_until = end.astimezone(timezone.utc).isoformat()
-                self.repository.set_contact_pause(
-                    turn["user_id"], turn["character_id"], paused_until,
-                    "model:" + turn["id"],
-                )
-                return {"paused": True, "period": period, "until": paused_until}
-            if name == "resume_contact":
-                if arguments:
-                    raise MiraError("invalid_tool_arguments")
-                self.repository.resume_contact(
-                    turn["user_id"], turn["character_id"], "model:" + turn["id"]
-                )
-                return {"paused": False}
-            if name == "create_follow_up":
-                if set(arguments) != {"topic", "due_at", "expires_at"} or any(
-                    not isinstance(arguments[key], str) for key in arguments
-                ):
-                    raise MiraError("invalid_tool_arguments")
-                topic = arguments["topic"].strip()
-                due = datetime.fromisoformat(arguments["due_at"])
-                expires = datetime.fromisoformat(arguments["expires_at"])
-                if (not topic or len(topic) > 160 or due.tzinfo is None or
-                    expires.tzinfo is None or due <= datetime.now(timezone.utc) or
-                    expires <= due or expires - due > timedelta(days=7)):
-                    raise MiraError("invalid_tool_arguments")
-                if not self.repository.proactive_enabled(turn["user_id"], turn["character_id"]):
-                    raise MiraError("proactive_disabled")
-                row = self.repository.add_follow_up(
-                    turn, topic, due.astimezone(timezone.utc).isoformat(),
-                    expires.astimezone(timezone.utc).isoformat(),
-                )
-                return {"saved": row["status"] == "pending", "id": row["id"],
-                        "topic": row["topic"], "due_at": row["due_at"],
-                        "expires_at": row["expires_at"]}
-            if name == "list_follow_ups":
-                if arguments:
-                    raise MiraError("invalid_tool_arguments")
-                return {"follow_ups": [
-                    {"id": row["id"], "topic": row["topic"],
-                     "due_at": row["due_at"], "expires_at": row["expires_at"]}
-                    for row in self.repository.list_follow_ups(
-                        turn["user_id"], turn["character_id"]
-                    )
-                ]}
-            if name == "close_follow_up":
-                if (set(arguments) != {"id", "status"} or
-                    not isinstance(arguments["id"], str) or
-                    arguments["status"] not in {"resolved", "cancelled"}):
-                    raise MiraError("invalid_tool_arguments")
-                self.repository.close_follow_up(
-                    turn["user_id"], turn["character_id"],
-                    arguments["id"], arguments["status"],
-                )
-                return {"closed": True, "id": arguments["id"],
-                        "status": arguments["status"]}
-            raise MiraError("unknown_tool")
-        except (ValueError, TypeError):
-            return {"error": "invalid_tool_arguments"}
-        except MiraError as exc:
-            return {"error": exc.code}
+        return self.tools.execute(turn, call)
 
     def _generate(self, turn, character):
         turn_id = turn["id"]
@@ -358,41 +205,132 @@ class ConversationService:
                                      memories, handoff, tasks, sent_tasks)
         except MiraError as exc:
             self.repository.mark_failed(turn_id, exc.code)
+            if self.task_state.load(turn_id) is not None:
+                self.task_state.set_status(turn_id, "failed")
             return self._result(self.repository.get_turn(turn_id))
-        qq_reply = turn["source"].startswith("qq:")
-        tools = CHAT_TOOLS + [QQ_QUOTE_TOOL] if qq_reply else CHAT_TOOLS
-        quote_current_message = False
-        for _ in range(4):
+        tools = self.tools.definitions(turn)
+        file_requested = bool(FILE_REQUEST.search(user_message["text"]))
+        if "file.create.text" in self.tools.capabilities(turn):
+            messages[0]["content"] += ("\n若用户明确要求 Markdown 或纯文本文件，可在内容准备好后"
+                                      "调用 create_text_file；只有工具成功才能说文件已生成。"
+                                      "文件是否送达仍以平台投递结果为准。")
+            if file_requested:
+                messages[0]["content"] += (
+                    "\n本轮用户明确要求文件。不要把整篇文件内容写在普通回复里；"
+                    "调用 create_text_file 保存首段，较长内容再用 append_text_file 分段追加。"
+                    "单次工具参数中的正文尽量控制在约一千汉字以内。"
+                )
+        if "web.search" not in self.tools.capabilities(turn):
+            messages[0]["content"] += ("\n当前没有可用的网页检索工具。涉及实时信息时说明无法核实，"
+                                      "不要编造已检索的来源或最新价格。")
+        messages[0]["content"] += ("\n只有多阶段目标才使用 update_todo 维护一层结果清单；"
+                                  "每项写目标结果与完成条件，完成时引用已成功的工具调用 ID。"
+                                  "工具调用后继续判断，不要把工具执行当作最终回复。")
+        state = self.task_state.start(turn_id, messages)
+        if self.task_state.has_unknown_tool_call(turn_id):
+            self.repository.mark_failed(turn_id, "tool_result_unknown")
+            self.task_state.set_status(turn_id, "failed")
+            return self._result(self.repository.get_turn(turn_id))
+        messages = state["messages"]
+        quote_current_message = any(
+            message.get("role") == "tool" and
+            json.loads(message["content"]).get("quote_current_message", False)
+            for message in messages if message.get("role") == "tool"
+        )
+        rounds = 0
+        while rounds < (20 if self.task_state.load(turn_id)["todo"] else 4):
+            if self._cancelled(turn_id):
+                return self._result(self.repository.get_turn(turn_id))
+            rounds += 1
             attempt = self.repository.begin_attempt(turn_id, "openai_compatible", self.settings.model)
             try:
-                assistant, input_tokens, output_tokens = self.provider.generate(messages, tools)
+                output_limit = max(self.settings.max_output_tokens, 4096) if file_requested else None
+                if output_limit is None:
+                    assistant, input_tokens, output_tokens = self.provider.generate(
+                        messages, tools,
+                    )
+                else:
+                    assistant, input_tokens, output_tokens = self.provider.generate(
+                        messages, tools, max_output_tokens=output_limit,
+                    )
             except MiraError as exc:
                 self.repository.finish(turn_id, "failed", "openai_compatible",
                                        self.settings.model, attempt, error_code=exc.code)
+                self.task_state.set_status(turn_id, "failed")
+                return self._result(self.repository.get_turn(turn_id))
+            if self._cancelled(turn_id):
+                self.repository.complete_attempt(turn_id, attempt, input_tokens, output_tokens)
                 return self._result(self.repository.get_turn(turn_id))
             calls = assistant.get("tool_calls") or []
             if calls:
                 self.repository.complete_attempt(turn_id, attempt, input_tokens, output_tokens)
-                messages.append(assistant)
+                history_assistant = self.tools.compact_assistant(assistant)
+                self.task_state.append_message(turn_id, history_assistant)
+                messages.append(history_assistant)
                 try:
                     for call in calls:
-                        result = self._execute_tool(turn, call)
+                        if self._cancelled(turn_id):
+                            return self._result(self.repository.get_turn(turn_id))
+                        result = self.task_state.begin_tool_call(turn_id, call)
+                        if result is None:
+                            result = self._execute_tool(turn, call)
+                            message = self.task_state.finish_tool_call(turn_id, call["id"], result)
+                        else:
+                            message = {"role": "tool", "tool_call_id": call["id"],
+                                       "content": json.dumps(result, ensure_ascii=False)}
+                            self.task_state.append_message(turn_id, message)
                         quote_current_message |= result.get("quote_current_message", False)
-                        messages.append({"role": "tool", "tool_call_id": call["id"],
-                                         "content": json.dumps(result, ensure_ascii=False)})
-                except sqlite3.Error:
-                    self.repository.mark_failed(turn_id, "storage_error")
+                        messages.append(message)
+                except (sqlite3.Error, MiraError) as exc:
+                    code = exc.code if isinstance(exc, MiraError) else "storage_error"
+                    self.repository.mark_failed(turn_id, code)
+                    self.task_state.set_status(turn_id, "failed")
                     return self._result(self.repository.get_turn(turn_id))
                 continue
             text = assistant["content"]
             if not isinstance(text, str) or not text.strip():
                 self.repository.finish(turn_id, "failed", "openai_compatible",
                                        self.settings.model, attempt, error_code="empty_response")
+                self.task_state.set_status(turn_id, "failed")
                 return self._result(self.repository.get_turn(turn_id))
+            artifact_rows = [row for row in self.task_state.artifacts(turn_id)
+                             if self.task_state.valid_artifact(turn_id, row["id"])]
+            artifacts = tuple(row["path"] for row in artifact_rows)
+            requested = FILE_FORMAT.search(user_message["text"])
+            requested_suffix = ({"pdf": ".pdf", "docx": ".docx",
+                                 "markdown": ".md", "txt": ".txt"}
+                                .get(requested.group().lower(), requested.group().lower())
+                                if requested else None)
+            if FILE_REQUEST.search(user_message["text"]) and (
+                not artifacts or (requested_suffix and not any(
+                    row["filename"].lower().endswith(requested_suffix)
+                    for row in artifact_rows
+                ))
+            ):
+                text = "本轮未生成所要求格式的可交付文件，当前无法完成文件交付。"
+                if artifacts:
+                    text += "已生成的文本文件仅作为替代材料。"
+            todo = self.task_state.load(turn_id)["todo"]
+            remaining = [item["outcome"] for item in todo
+                         if item["status"] != "completed"]
+            if remaining:
+                text += "\n\n尚未完成：" + "；".join(remaining[:4])
+            if turn["source"].startswith("qq:"):
+                self.task_state.queue_outbound(turn_id, [row["id"] for row in artifact_rows])
             self.repository.finish(turn_id, "completed", "openai_compatible",
                                    self.settings.model, attempt, text=text,
                                    input_tokens=input_tokens, output_tokens=output_tokens)
+            self.task_state.set_status(turn_id, "completed")
             return ConversationResult(turn_id, "completed", text,
-                                      quote_current_message=quote_current_message)
+                                      quote_current_message=quote_current_message,
+                                      artifacts=artifacts)
         self.repository.mark_failed(turn_id, "tool_round_limit")
+        self.task_state.set_status(turn_id, "failed")
         return self._result(self.repository.get_turn(turn_id))
+
+    def _cancelled(self, turn_id):
+        if not self.task_state.load(turn_id)["cancel_requested"]:
+            return False
+        self.repository.mark_failed(turn_id, "cancelled")
+        self.task_state.set_status(turn_id, "failed")
+        return True

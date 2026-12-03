@@ -88,6 +88,15 @@ def main(argv=None):
                     daemon=True)
     print(f"正在和 {character['display_name']} 聊天。{HELP}")
     print("配置优先级：进程环境变量高于当前目录 .env。")
+    for turn in repository.waiting_task_turns(user_id, character_id, "cli"):
+        print("正在继续上次中断的任务……", flush=True)
+        result = service.resume_turn(turn["id"], user_id, character_id)
+        if result.status == "completed":
+            print(f"{character['display_name']}：{result.text}")
+            for path in result.artifacts:
+                print("已生成文件：" + path)
+        else:
+            print(f"上次任务未能继续：{result.error_code}")
     worker.start()
     try:
         while True:
@@ -158,6 +167,8 @@ def main(argv=None):
                     ))
                 if result.status == "completed":
                     print(f"{character['display_name']}：{result.text}")
+                    for path in result.artifacts:
+                        print("已生成文件：" + path)
                 else:
                     print(f"本轮失败：{result.error_code}；输入 /retry 可手动重试。")
             except MiraError as exc:

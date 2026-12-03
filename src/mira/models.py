@@ -20,6 +20,7 @@ class ConversationResult:
     error_code: Optional[str] = None
     retryable: bool = False
     quote_current_message: bool = False
+    artifacts: tuple[str, ...] = ()
 
 
 class MiraError(Exception):

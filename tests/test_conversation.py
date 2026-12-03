@@ -3,12 +3,14 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from mira.config import Settings
 from mira.conversation import ConversationService
+from mira.context import build_context
 from mira.models import MessageInput, MiraError
 from mira.storage import ConversationRepository
 
@@ -20,10 +22,12 @@ class FakeProvider:
         self.reply = None
         self.responses = []
         self.tools = []
+        self.output_limits = []
 
-    def generate(self, messages, tools=None):
+    def generate(self, messages, tools=None, max_output_tokens=None):
         self.calls.append(copy.deepcopy(messages))
         self.tools.append(tools)
+        self.output_limits.append(max_output_tokens)
         if self.error:
             raise MiraError(self.error)
         if self.responses:
@@ -129,6 +133,124 @@ class ConversationTests(unittest.TestCase):
             self.service.handle_message(self.message("3", "继续"))
         self.assertEqual(self.repository.get_turn(first.turn_id)["status"], "completed")
 
+    def test_detailed_character_card_guides_conversation(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        character["history"] = "曾在一家书店策划读书会。"
+        character["motivation"] = "留意生活里的具体小事。"
+        character["character_card"] = "【动机】留意生活里的具体小事。"
+        self.character_path.write_text(json.dumps(character, ensure_ascii=False), encoding="utf-8")
+        self.service.handle_message(self.message("card", "今天过得怎么样？"))
+        system = self.provider.calls[-1][0]["content"]
+        self.assertIn("成长与过往：曾在一家书店策划读书会。", system)
+        self.assertIn("核心动机：留意生活里的具体小事。", system)
+        self.assertIn(character["character_card"], system)
+        self.assertIn("与当前背景冲突时以当前背景为准", system)
+        self.assertIn("以第一人称自然交流", system)
+        self.assertIn("想清楚她会说什么、用什么语气", system)
+        self.assertIn("用户随口问“你是谁呀”这类话时", system)
+        self.assertIn("普通闲聊先回应对方的语气和意图", system)
+        self.assertNotIn("你是虚拟角色", system)
+        self.assertNotIn("假设或想象语气", system)
+
+    def test_casual_identity_question_ignores_old_self_introductions(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        history = [
+            ("晚上吃什么？", "随便做点面。", now),
+            ("你是谁呀", "我是 Mira，你老婆。渡口那家书店是我在管。", now),
+            ("你会怎么介绍自己？", "我是虚拟角色，不是真人。", now),
+        ]
+        messages = build_context(character, history, "你是谁呀.", now, 12000,
+                                 preferences=[{"kind": "nickname", "value": "小墨"}])
+        self.assertEqual([message["role"] for message in messages],
+                         ["system", "user", "assistant", "user"])
+        self.assertIn("晚上吃什么？", messages[1]["content"])
+        self.assertEqual(messages[-1]["content"], "你是谁呀.")
+        self.assertIn("不说出双方的名字，也不复述人物履历", messages[0]["content"])
+        self.assertIn("这是用户的昵称，不是你的名字", messages[0]["content"])
+        self.assertIn("回复里不要出现你或用户的姓名、昵称", messages[0]["content"])
+        self.assertIn("不要凭人物背景编造用户到过的地方或两人共同经历", messages[0]["content"])
+        named = build_context(character, history, "你叫什么名字？", now, 12000)
+        self.assertNotIn("回复里不要出现你或用户的姓名、昵称", named[0]["content"])
+
+    def test_unrecorded_shared_memory_question_has_explicit_evidence_limit(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        messages = build_context(character, [], "你还记得我们上次去哪了吗", now, 12000)
+        self.assertIn("历史对话里若没有这件事的明确依据", messages[0]["content"])
+        self.assertIn("不要提记录、检索或记忆库", messages[0]["content"])
+        proof = build_context(character, [], "不是，你怎么证明", now, 12000)
+        self.assertIn("不要为了证明身份举出未经确认的共同往事", proof[0]["content"])
+
+    def test_sent_scheduled_message_text_is_not_used_as_user_history(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        messages = build_context(
+            character, [], "你是谁呀", now, 12000,
+            scheduled_messages=[{"updated_at": now, "text": "昨天的面试怎么样"}],
+        )
+        self.assertNotIn("面试", messages[0]["content"])
+        self.assertIn("已发送定时消息的时间", messages[0]["content"])
+
+    def test_repeated_identity_question_keeps_natural_prior_reply(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        history = [("你是谁呀.", "怎么，连我都认不出来了？", now)]
+        messages = build_context(character, history, "你是谁呀.", now, 12000)
+        self.assertEqual([message["role"] for message in messages],
+                         ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[2]["content"], "怎么，连我都认不出来了？")
+
+    def test_same_question_next_day_does_not_reuse_temporary_answer(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        yesterday = "2026-12-02T19:00:00+08:00"
+        today = "2026-12-03T19:00:00+08:00"
+        history = [("晚饭吃什么？", "冰箱里有白菜，煮面吧。", yesterday)]
+        messages = build_context(character, history, "晚饭吃什么？", today, 12000)
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
+        self.assertIn("上次问同一句是在另一天", messages[0]["content"])
+        self.assertNotIn("冰箱里有白菜", messages[0]["content"])
+
+    def test_raw_history_delete_hides_model_history_and_blocks_pending_work(self):
+        first = self.message("first", "我以前喜欢蓝色")
+        first_result = self.service.handle_message(first)
+        second = self.message("second", "现在喜欢绿色")
+        second_result = self.service.handle_message(second)
+        pending, _ = self.repository.create_or_get(self.message("pending", "还在处理"))
+        with self.assertRaisesRegex(MiraError, "raw_history_busy"):
+            self.repository.delete_raw_history("user", "mira", [first_result.turn_id])
+        self.repository.mark_failed(pending["id"], "test_failure")
+        with self.assertRaisesRegex(MiraError, "raw_history_not_found"):
+            self.repository.delete_raw_history("user", "mira", [first_result.turn_id, "missing"])
+        self.assertEqual(self.repository.user_message(first_result.turn_id)["text"], first.text)
+        self.assertEqual(self.repository.delete_raw_history(
+            "user", "mira", [first_result.turn_id]
+        ), 1)
+        self.assertEqual(self.repository.user_message(first_result.turn_id)["text"], "")
+        self.assertEqual(self.repository.assistant_message(first_result.turn_id)["text"], "")
+        self.assertEqual(self.repository.history_before(
+            self.repository.get_turn(second_result.turn_id), 10
+        ), [])
+        self.assertEqual(self.repository.user_messages_before(
+            self.repository.get_turn(second_result.turn_id), 20
+        )[0], 0)
+        self.assertEqual(self.repository.connection.execute(
+            "SELECT messages_json FROM task_runs WHERE turn_id=?", (second_result.turn_id,)
+        ).fetchone()[0], "[]")
+        with self.assertRaisesRegex(MiraError, "raw_history_deleted"):
+            self.service.handle_message(first)
+
+    def test_explicit_user_correction_takes_priority_in_context(self):
+        character = json.loads(self.character_path.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        history = [
+            ("我们上次去了植物园。", "植物园那次啊。", now),
+            ("不对，是博物馆。", "好，是博物馆。", now),
+        ]
+        messages = build_context(character, history, "上次去哪了？", now, 12000)
+        self.assertIn("以更正后的说法为准", messages[0]["content"])
+        self.assertIn("不对，是博物馆。", messages[-3]["content"])
+
     def test_save_failure_does_not_report_success(self):
         original = self.repository.finish
 
@@ -141,11 +263,14 @@ class ConversationTests(unittest.TestCase):
         self.repository.finish = original
         self.assertEqual(self.service.latest_turn("user", "mira")["status"], "pending")
         self.service.recover()
-        self.assertEqual(self.service.latest_turn("user", "mira")["error_code"], "interrupted")
+        turn = self.service.latest_turn("user", "mira")
+        self.assertEqual(self.service.task_state.load(turn["id"])["status"], "waiting")
         self.assertEqual(self.repository.connection.execute(
             "SELECT error_code FROM model_calls WHERE turn_id=?",
-            (self.service.latest_turn("user", "mira")["id"],),
+            (turn["id"],),
         ).fetchone()[0], "interrupted")
+        self.assertEqual(self.service.resume_turn(turn["id"], "user", "mira").status,
+                         "completed")
 
     def test_empty_reply_and_invalid_character(self):
         self.provider.reply = "  "
@@ -167,7 +292,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.service.list_preferences("other-user", "mira"), [])
         self.service.handle_message(self.message("1", "我几点面试？"))
         system = self.provider.calls[-1][0]["content"]
-        self.assertIn("用户希望被称为：小墨", system)
+        self.assertIn("用户偏好的称呼：小墨", system)
         self.assertIn("用户希望的回复方式：简短一些", system)
         self.assertIn("用户不愿讨论的话题：考研", system)
         self.assertIn("当前以「面试改为下午四点」为准", system)
@@ -179,7 +304,7 @@ class ConversationTests(unittest.TestCase):
         self.service.remove_preference("user", "mira", nickname["id"])
         self.service.handle_message(self.message("2", "继续"))
         self.assertNotIn("用户已更正旧说法", self.provider.calls[-1][0]["content"])
-        self.assertNotIn("用户希望被称为：小墨", self.provider.calls[-1][0]["content"])
+        self.assertNotIn("用户偏好的称呼：小墨", self.provider.calls[-1][0]["content"])
         with self.assertRaisesRegex(MiraError, "preference_not_found"):
             self.service.remove_preference("user", "mira", correction["id"])
 
@@ -212,6 +337,157 @@ class ConversationTests(unittest.TestCase):
         self.assertIn('"saved": true', self.provider.calls[-1][-1]["content"])
         self.assertEqual(self.service.handle_message(first), result)
         self.assertEqual(len(self.provider.calls), 2)
+
+    def test_result_checklist_allows_longer_tool_work_and_creates_real_file(self):
+        def call(call_id, name, arguments):
+            return {"id": call_id, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}
+
+        checklist = {"items": [{"id": "guide", "outcome": "已生成攻略文件",
+                                "done_when": "文件存在", "status": "active"}]}
+        self.provider.responses = [
+            ({"role": "assistant", "content": None,
+              "tool_calls": [call("todo-1", "update_todo", checklist)]}, 10, 4),
+            ({"role": "assistant", "content": None,
+              "tool_calls": [call("file-1", "create_text_file", {
+                  "filename": "攻略.md", "content": "# 行程\n"})]}, 10, 4),
+            ({"role": "assistant", "content": None,
+              "tool_calls": [call("file-2", "append_text_file", {
+                  "artifact_id": "placeholder", "content": "第一天出发。"})]}, 10, 4),
+            ({"role": "assistant", "content": None,
+              "tool_calls": [call("todo-2", "update_todo", {"items": [{
+                  "id": "guide", "outcome": "已生成攻略文件", "done_when": "文件存在",
+                  "status": "completed", "evidence": "file-1"}]})]}, 10, 4),
+            ({"role": "assistant", "content": "攻略已生成。"}, 10, 4),
+        ]
+        original_append = self.provider.responses[2][0]["tool_calls"][0]
+
+        def fill_artifact_id(messages, tools=None, max_output_tokens=None):
+            if len(self.provider.calls) == 2:
+                first_result = json.loads(messages[-1]["content"])
+                original_append["function"]["arguments"] = json.dumps({
+                    "artifact_id": first_result["artifact_id"], "content": "第一天出发。"
+                }, ensure_ascii=False)
+            return FakeProvider.generate(self.provider, messages, tools,
+                                         max_output_tokens)
+
+        with patch.object(self.provider, "generate", side_effect=fill_artifact_id):
+            result = self.service.handle_message(self.message("task-1", "生成攻略文件"))
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(result.artifacts), 1)
+        self.assertEqual(Path(result.artifacts[0]).read_text(encoding="utf-8"),
+                         "# 行程\n第一天出发。")
+        self.assertEqual(self.service.handle_message(self.message("task-1", "生成攻略文件")),
+                         result)
+        self.assertEqual(len(self.provider.calls), 5)
+        self.assertEqual(self.provider.output_limits, [4096] * 5)
+        self.assertEqual(self.service.task_state.load(result.turn_id)["todo"][0]["status"],
+                         "completed")
+
+    def test_requested_file_format_is_checked_against_artifact(self):
+        self.provider.responses = [
+            ({"role": "assistant", "content": None, "tool_calls": [{
+                "id": "file-call", "type": "function", "function": {
+                    "name": "create_text_file",
+                    "arguments": '{"filename":"攻略.md","content":"# 攻略"}',
+                },
+            }]}, 10, 4),
+            ({"role": "assistant", "content": "PDF 已生成。"}, 10, 4),
+        ]
+        result = self.service.handle_message(self.message("pdf-1", "生成 PDF 文件"))
+        self.assertIn("未生成所要求格式", result.text)
+        self.assertTrue(result.artifacts[0].endswith(".md"))
+
+    def test_file_tool_is_available_for_qq_delivery(self):
+        result = self.service.handle_message(replace(
+            self.message("qq-no-file", "生成攻略文件"), source="qq:app"))
+        self.assertEqual(result.status, "completed")
+        self.assertIn("create_text_file", [
+            item["function"]["name"] for item in self.provider.tools[-1]
+        ])
+
+    def test_web_research_is_exposed_only_with_configured_key(self):
+        self.service.prepare()
+        turn, _ = self.repository.create_or_get(self.message("web-1", "查资料"))
+        call = {"function": {"name": "web_research",
+                             "arguments": '{"query":"上海博物馆开放时间"}'}}
+        self.assertEqual(self.service._execute_tool(turn, call), {"error": "unknown_tool"})
+        self.service = ConversationService(
+            replace(self.settings, web_search_api_key="search-test-key"),
+            self.repository, self.provider,
+        )
+        with patch("mira.conversation_tools.httpx.get") as get:
+            get.return_value.json.return_value = {
+                "grounding": {"generic": [{"url": "https://museum.example/open",
+                                           "title": "开放信息",
+                                           "snippets": ["周二开放"]}]},
+                "sources": {"https://museum.example/open": {"age": ["", "2026-12-02"]}},
+            }
+            result = self.service._execute_tool(turn, call)
+        self.assertEqual(result["results"][0]["source_date"], "2026-12-02")
+        self.assertEqual(get.call_args.kwargs["headers"]["X-Subscription-Token"],
+                         "search-test-key")
+
+    def test_interrupted_task_resumes_from_saved_context(self):
+        self.service.prepare()
+        turn, _ = self.repository.create_or_get(self.message("resume-1", "完成任务"))
+        original = [{"role": "system", "content": "继续任务"},
+                    {"role": "user", "content": "完成任务"}]
+        self.service.task_state.start(turn["id"], original)
+        self.repository.recover_pending()
+        self.assertEqual(self.repository.get_turn(turn["id"])["status"], "pending")
+        self.assertEqual(self.service.task_state.load(turn["id"])["status"], "waiting")
+        self.provider.reply = "任务已完成。"
+        result = self.service.resume_turn(turn["id"], "user", "mira")
+        self.assertEqual(result.text, "任务已完成。")
+        self.assertEqual(self.provider.calls[-1], original)
+
+    def test_cancelled_task_stops_before_next_model_call(self):
+        self.service.prepare()
+        turn, _ = self.repository.create_or_get(self.message("cancel-1", "完成任务"))
+        self.service.task_state.start(turn["id"], [{"role": "user", "content": "完成任务"}])
+        self.repository.recover_pending()
+        self.assertTrue(self.service.task_state.request_cancel(turn["id"]))
+        result = self.service.resume_turn(turn["id"], "user", "mira")
+        self.assertEqual((result.status, result.error_code), ("failed", "cancelled"))
+        self.assertEqual(self.provider.calls, [])
+
+    def test_unknown_tool_outcome_is_not_reexecuted_after_restart(self):
+        self.service.prepare()
+        turn, _ = self.repository.create_or_get(self.message("resume-2", "保存任务"))
+        self.service.task_state.start(turn["id"], [{"role": "user", "content": "保存任务"}])
+        self.service.task_state.begin_tool_call(turn["id"], {
+            "id": "pending-1", "function": {"name": "create_scheduled_task"},
+        })
+        self.repository.recover_pending()
+        recovered = self.repository.get_turn(turn["id"])
+        self.assertEqual(recovered["status"], "failed")
+        self.assertEqual(recovered["error_code"], "tool_result_unknown")
+
+    def test_qq_result_queues_text_and_file_for_delivery(self):
+        self.provider.responses = [
+            ({"role": "assistant", "content": None, "tool_calls": [{
+                "id": "file-call", "type": "function", "function": {
+                    "name": "create_text_file",
+                    "arguments": '{"filename":"攻略.md","content":"# 攻略"}',
+                },
+            }]}, 10, 4),
+            ({"role": "assistant", "content": "攻略已生成。"}, 10, 4),
+        ]
+        result = self.service.handle_message(replace(
+            self.message("qq-file", "生成攻略文件"), source="qq:app",
+        ))
+        rows = self.repository.connection.execute(
+            "SELECT part,status FROM task_outbound WHERE turn_id=? ORDER BY part",
+            (result.turn_id,),
+        ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["status"] for row in rows}, {"pending"})
+        self.assertTrue(self.service.task_state.claim_outbound(result.turn_id, "text"))
+        self.assertFalse(self.service.task_state.claim_outbound(result.turn_id, "text"))
+        self.service.task_state.finish_outbound(result.turn_id, "text", "submitted")
+        self.assertEqual(len(self.repository.pending_outbound_turns("user", "mira", "qq:")),
+                         1)
 
     def test_qq_quote_is_optional_model_decision(self):
         normal = self.service.handle_message(replace(

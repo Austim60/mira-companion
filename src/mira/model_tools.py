@@ -196,3 +196,54 @@ CHAT_TOOLS = [
         },
     },
 ]
+
+UPDATE_TODO_TOOL = {
+    "type": "function", "function": {
+        "name": "update_todo",
+        "description": "仅在目标需要多个阶段时维护一层结果清单。每项写要达到的结果与完成条件，不写工具调用步骤；直接可回答的问题不要创建清单。已有清单可根据新证据更新。",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "maxItems": 8, "items": {
+                "type": "object", "properties": {
+                    "id": {"type": "string"},
+                    "outcome": {"type": "string"},
+                    "done_when": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "active", "completed", "blocked"]},
+                    "evidence": {"type": "string", "description": "完成时填写已取得的工具结果或产物标识"},
+                }, "required": ["id", "outcome", "done_when", "status"],
+                   "additionalProperties": False,
+            }},
+        }, "required": ["items"], "additionalProperties": False},
+    },
+}
+
+CREATE_TEXT_FILE_TOOL = {
+    "type": "function", "function": {
+        "name": "create_text_file",
+        "description": "将已经整理好的内容保存为 UTF-8 Markdown 或纯文本文件。只在当前渠道能交付本地文件时使用；返回真实产物标识。",
+        "parameters": {"type": "object", "properties": {
+            "filename": {"type": "string", "description": "以 .md 或 .txt 结尾的文件名"},
+            "content": {"type": "string", "description": "完整文件内容"},
+        }, "required": ["filename", "content"], "additionalProperties": False},
+    },
+}
+
+APPEND_TEXT_FILE_TOOL = {
+    "type": "function", "function": {
+        "name": "append_text_file",
+        "description": "向本轮已经生成的 Markdown 或纯文本文件追加下一段内容；长文件可分段写入。",
+        "parameters": {"type": "object", "properties": {
+            "artifact_id": {"type": "string", "description": "create_text_file 返回的产物标识"},
+            "content": {"type": "string", "description": "要追加的文字"},
+        }, "required": ["artifact_id", "content"], "additionalProperties": False},
+    },
+}
+
+WEB_RESEARCH_TOOL = {
+    "type": "function", "function": {
+        "name": "web_research",
+        "description": "检索当前网页资料，返回相关内容片段、来源链接和可用的发布日期。需要实时信息或核对外部事实时使用；不能把片段当作已验证的最新价格或营业状态。",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "具体检索问题，包含地点、日期等必要条件"},
+        }, "required": ["query"], "additionalProperties": False},
+    },
+}

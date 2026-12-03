@@ -16,9 +16,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .config import load_character, load_settings
+from .character_import import analyze_character_description
+from .config import CHARACTER_DETAIL_FIELDS, load_character, load_settings
 from .memory_storage import MemoryRepository
 from .models import MiraError
+from .provider import OpenAICompatibleProvider
 from .standalone import MiraRuntime, USER_ID
 from .storage import ConversationRepository
 from .scheduled import ScheduledTaskService
@@ -54,6 +56,19 @@ class CharacterInput(BaseModel):
     speaking_style: str
     background: str
     boundaries: str
+    appearance: str = ""
+    history: str = ""
+    motivation: str = ""
+    traits: str = ""
+    interests: str = ""
+    relationship: str = ""
+    emotional_style: str = ""
+    experience_rules: str = ""
+    character_card: str = ""
+
+
+class CharacterAnalysisInput(BaseModel):
+    description: str = Field(min_length=1, max_length=4000)
 
 
 class ModelInput(BaseModel):
@@ -66,6 +81,14 @@ class ModelInput(BaseModel):
 
 class CorrectionInput(BaseModel):
     content: str = Field(min_length=1, max_length=300)
+
+
+class MemoryBatchInput(BaseModel):
+    ids: list[str] = Field(min_length=1)
+
+
+class ConversationBatchInput(BaseModel):
+    ids: list[str] = Field(min_length=1)
 
 
 class OrganizeMemoryInput(BaseModel):
@@ -204,11 +227,20 @@ def create_app(root=None, runtime=None):
     def state(_=Depends(session)):
         settings = load_settings(root, require_model=False)
         character = character_or_none()
+        character_revisions = []
         bot = runtime.config.bot()
         counts = {"turns": 0, "memories": 0, "pending_jobs": 0,
                   "failed_jobs": 0, "model_calls": 0}
         repo = repository()
         try:
+            if character:
+                memory = MemoryRepository(repo)
+                character = memory.effective_character(
+                    character, USER_ID, character["character_id"]
+                )
+                character_revisions = memory.character_revisions(
+                    USER_ID, character["character_id"]
+                )
             for name, query in {
                 "turns": "SELECT COUNT(*) FROM turns WHERE status='completed' AND source<>'admin'",
                 "memories": "SELECT COUNT(*) FROM memory_items WHERE status IN ('active','open','resolved')",
@@ -228,6 +260,7 @@ def create_app(root=None, runtime=None):
                     "last_error": runtime.qq.last_error,
                     "pending_user": runtime.qq.pending_user},
             "character": character,
+            "character_revisions": character_revisions,
             "model": {"base_url": settings.base_url, "model": settings.model,
                       "temperature": settings.temperature,
                       "max_output_tokens": settings.max_output_tokens,
@@ -295,11 +328,27 @@ def create_app(root=None, runtime=None):
         output.seek(0)
         return StreamingResponse(output, media_type="image/png")
 
+    @app.post("/api/character/analyze")
+    def analyze_character(body: CharacterAnalysisInput, _=Depends(mutation)):
+        settings = load_settings(root)
+        fields = analyze_character_description(
+            body.description, OpenAICompatibleProvider(settings)
+        )
+        return {"fields": fields}
+
     @app.post("/api/character")
     def save_character(body: CharacterInput, _=Depends(mutation)):
         data = body.model_dump()
-        if any(not value.strip() or len(value) > 2000 for value in data.values()):
+        required = ("character_id", "display_name", "personality", "speaking_style",
+                    "background", "boundaries")
+        optional = [key for key, _ in CHARACTER_DETAIL_FIELDS]
+        if (any(not data[key].strip() or len(data[key]) > 2000 for key in required) or
+            any(len(data[key]) > 2000 for key in optional) or
+            len(data["character_card"]) > 4000):
             raise MiraError("invalid_character")
+        for key in (*optional, "character_card"):
+            if not data[key].strip():
+                data.pop(key)
         settings = load_settings(root, require_model=False)
         path = Path(settings.character_path)
         if path.exists() and load_character(path)["character_id"] != body.character_id:
@@ -314,6 +363,11 @@ def create_app(root=None, runtime=None):
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                              encoding="utf-8")
         temporary.replace(path)
+        repo = repository()
+        try:
+            MemoryRepository(repo).deactivate_character_revisions(USER_ID, body.character_id)
+        finally:
+            repo.close()
         runtime.events.add("character", "角色设定已保存")
         return {"saved": True}
 
@@ -339,25 +393,61 @@ def create_app(root=None, runtime=None):
         response.headers["Cache-Control"] = "no-store"
         character = character_or_none()
         if not character:
-            return {"items": [], "next_before": None}
+            return {"items": [], "total": 0, "next_before": None}
         repo = repository()
         try:
+            total = repo.connection.execute(
+                "SELECT COUNT(*) FROM turns t WHERE t.user_id=? AND t.character_id=? "
+                "AND t.source<>'admin' AND NOT EXISTS "
+                "(SELECT 1 FROM context_hidden_turns h "
+                "WHERE h.turn_id=t.id AND h.raw_deleted=1)",
+                (USER_ID, character["character_id"]),
+            ).fetchone()[0]
             rows = repo.connection.execute(
-                "SELECT t.sequence, t.status, u.occurred_at, u.text AS user_text, "
+                "SELECT t.id, t.sequence, t.status, u.occurred_at, u.text AS user_text, "
                 "a.text AS reply, j.status AS job_status, j.error_code AS job_error, "
-                "s.turn_id IS NOT NULL AS suppressed FROM turns t "
+                "s.turn_id IS NOT NULL AS suppressed, "
+                "h.turn_id IS NOT NULL AS context_hidden FROM turns t "
                 "JOIN messages u ON u.turn_id=t.id AND u.role='user' "
                 "LEFT JOIN messages a ON a.turn_id=t.id AND a.role='assistant' "
                 "LEFT JOIN memory_jobs j ON j.turn_id=t.id "
                 "LEFT JOIN memory_suppressions s ON s.turn_id=t.id "
+                "LEFT JOIN context_hidden_turns h ON h.turn_id=t.id "
                 "WHERE t.user_id=? AND t.character_id=? AND t.source<>'admin' "
+                "AND (h.raw_deleted IS NULL OR h.raw_deleted=0) "
                 "AND (? IS NULL OR t.sequence<?) ORDER BY t.sequence DESC LIMIT 21",
                 (USER_ID, character["character_id"], before, before),
             ).fetchall()
-            return {"items": [dict(row) for row in rows[:20]],
+            return {"items": [dict(row) for row in rows[:20]], "total": total,
                     "next_before": rows[19]["sequence"] if len(rows) > 20 else None}
         finally:
             repo.close()
+
+    @app.post("/api/conversations/bulk-delete")
+    def delete_conversations(body: ConversationBatchInput, _=Depends(mutation)):
+        character = character_or_none()
+        if not character:
+            raise HTTPException(status_code=404)
+        repo = repository()
+        try:
+            count = repo.delete_raw_history(USER_ID, character["character_id"], body.ids)
+        finally:
+            repo.close()
+        runtime.events.add("memory", f"管理端已删除 {count} 条原始对话")
+        return {"deleted": count}
+
+    @app.post("/api/conversations/clear")
+    def clear_conversations(_=Depends(mutation)):
+        character = character_or_none()
+        if not character:
+            raise HTTPException(status_code=404)
+        repo = repository()
+        try:
+            count = repo.delete_raw_history(USER_ID, character["character_id"])
+        finally:
+            repo.close()
+        runtime.events.add("memory", f"管理端已清空 {count} 条原始对话")
+        return {"deleted": count}
 
     @app.get("/api/memories")
     def list_memories(_=Depends(session)):
@@ -406,6 +496,36 @@ def create_app(root=None, runtime=None):
             repo.close()
         runtime.events.add("memory", "管理端已停止使用一条记忆")
         return {"forgotten": True}
+
+    @app.post("/api/memories/bulk-delete")
+    def delete_memories(body: MemoryBatchInput, _=Depends(mutation)):
+        character = character_or_none()
+        if not character:
+            raise HTTPException(status_code=404)
+        repo = repository()
+        try:
+            count = MemoryRepository(repo).forget_many(
+                USER_ID, character["character_id"], body.ids
+            )
+        finally:
+            repo.close()
+        runtime.events.add("memory", f"管理端已删除 {count} 条记忆")
+        return {"deleted": count}
+
+    @app.post("/api/memories/clear")
+    def clear_memories(_=Depends(mutation)):
+        character = character_or_none()
+        if not character:
+            raise HTTPException(status_code=404)
+        repo = repository()
+        try:
+            count = MemoryRepository(repo).forget_many(
+                USER_ID, character["character_id"]
+            )
+        finally:
+            repo.close()
+        runtime.events.add("memory", f"管理端已清空 {count} 条记忆")
+        return {"deleted": count}
 
     @app.post("/api/memories/{memory_id}/correct")
     def correct_memory(memory_id: str, body: CorrectionInput, _=Depends(mutation)):

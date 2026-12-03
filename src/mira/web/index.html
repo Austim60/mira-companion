@@ -71,11 +71,52 @@
         </section>
 
         <section id="page-character" class="page">
-          <div class="page-heading"><div><p class="eyebrow">对话设定</p><h1>角色与模型</h1><p>修改后从后续对话生效，角色 ID 保持稳定。</p></div></div>
-          <div class="grid-two align-start">
-            <article class="panel"><div class="panel-heading"><h2>角色设定</h2></div><form id="character-form" class="form-grid"><label>角色 ID<input name="character_id" required></label><label>显示名称<input name="display_name" required></label><label>性格<textarea name="personality" rows="3" required></textarea></label><label>说话方式<textarea name="speaking_style" rows="3" required></textarea></label><label>角色背景<textarea name="background" rows="4" required></textarea></label><label>互动边界<textarea name="boundaries" rows="4" required></textarea></label><div class="form-actions"><button class="primary" type="submit">保存角色</button></div></form></article>
-            <article class="panel"><div class="panel-heading"><h2>模型服务</h2></div><form id="model-form" class="form-grid"><label>接口地址<input name="base_url" type="url" placeholder="https://…"></label><label>模型名称<input name="model"></label><label>API Key<input name="api_key" type="password" autocomplete="new-password" placeholder="已保存时可留空"></label><div class="form-row"><label>温度<input name="temperature" type="number" min="0" max="2" step="0.1"></label><label>最大输出 Token<input name="max_output_tokens" type="number" min="1" max="8192"></label></div><p class="form-help">密钥仅保存在本机配置文件中，不会在页面回显。</p><div class="form-actions"><button class="primary" type="submit">保存模型</button></div></form></article>
-          </div>
+          <div class="page-heading"><div><p class="eyebrow">人物档案</p><h1>角色与模型</h1><p>把角色写成具体的人物，再决定她如何与你相处。修改后从下一轮对话生效。</p></div></div>
+          <form id="character-form" class="character-editor">
+            <article class="panel character-section">
+              <div class="character-section-heading"><span class="character-step">01</span><div><h2>身份与经历</h2><p>先确定她是谁、来自哪里，以及哪些经历属于既定故事。</p></div></div>
+              <div class="character-fields">
+                <label>显示名称<input name="display_name" required maxlength="2000"></label>
+                <label>角色 ID<input name="character_id" required maxlength="2000"><small>创建后保持不变，用于关联对话与记忆。</small></label>
+                <label class="field-wide">角色背景<textarea name="background" rows="3" required maxlength="2000"></textarea></label>
+                <label>外在印象<textarea name="appearance" rows="3" maxlength="2000" placeholder="年龄、外表、随身物品等人物细节"></textarea></label>
+                <label>成长与过往<textarea name="history" rows="3" maxlength="2000" placeholder="成长环境、工作经历、影响她的往事"></textarea></label>
+              </div>
+            </article>
+            <div class="character-section-grid">
+              <article class="panel character-section">
+                <div class="character-section-heading"><span class="character-step">02</span><div><h2>性格与兴趣</h2><p>写出推动她行动的动机，以及不那么完美的一面。</p></div></div>
+                <div class="character-fields single-column">
+                  <label>核心性格<textarea name="personality" rows="3" required maxlength="2000"></textarea></label>
+                  <label>核心动机<textarea name="motivation" rows="3" maxlength="2000"></textarea></label>
+                  <label>性格张力与弱点<textarea name="traits" rows="3" maxlength="2000"></textarea></label>
+                  <label>兴趣与习惯<textarea name="interests" rows="3" maxlength="2000"></textarea></label>
+                </div>
+              </article>
+              <article class="panel character-section">
+                <div class="character-section-heading"><span class="character-step">03</span><div><h2>说话与相处</h2><p>让语气、关系距离和情绪表达在不同场景中保持一致。</p></div></div>
+                <div class="character-fields single-column">
+                  <label>说话方式<textarea name="speaking_style" rows="3" required maxlength="2000"></textarea></label>
+                  <label>关系起点与距离<textarea name="relationship" rows="3" maxlength="2000"></textarea></label>
+                  <label>情绪表达与分歧<textarea name="emotional_style" rows="3" maxlength="2000"></textarea></label>
+                </div>
+              </article>
+            </div>
+            <article class="panel character-section">
+              <div class="character-section-heading"><span class="character-step">04</span><div><h2>相处原则与成长</h2><p>写清楚她如何处理分歧，以及长期相处中会怎样变化。</p></div></div>
+              <div class="character-fields">
+                <label>相处原则<textarea name="boundaries" rows="4" required maxlength="2000"></textarea></label>
+                <label>经历与成长规则<textarea name="experience_rules" rows="4" maxlength="2000"></textarea></label>
+              </div>
+              <details id="legacy-card-details" class="legacy-card"><summary>补充设定与完整描述导入</summary>
+                <div class="character-import"><label for="character-import-source">粘贴完整人物描述</label><textarea id="character-import-source" rows="6" maxlength="4000" placeholder="可以写身份、经历、性格、说话方式、关系边界等完整设定"></textarea><div class="character-import-actions"><p class="form-help">模型会提出分栏建议。先在浮窗中核对、修改差异，确认后才替换表单内容。</p><button id="character-analyze" class="secondary" type="button">分析并查看差异</button></div></div>
+                <label class="legacy-card-label">其他补充设定<textarea name="character_card" rows="4" maxlength="4000"></textarea></label><p class="form-help">旧版自由文本仍会生效；未归类的设定可以留在这里。</p>
+              </details>
+            </article>
+            <div class="character-save"><p>角色设定会影响后续聊天；用户事实和共同经历仍以有来源的记忆为准。</p><button class="primary" type="submit">保存角色设定</button></div>
+          </form>
+          <details class="panel character-revision-panel"><summary>查看自动调整记录</summary><div id="character-revisions" class="details-list"></div></details>
+          <article class="panel model-section"><div class="character-section-heading"><span class="character-step model-step">05</span><div><h2>模型配置</h2><p>角色设定完成后，再调整生成服务与回复参数。</p></div></div><form id="model-form" class="form-grid"><div class="model-fields"><label>接口地址<input name="base_url" type="url" placeholder="https://…"></label><label>模型名称<input name="model"></label><label>API Key<input name="api_key" type="password" autocomplete="new-password" placeholder="已保存时可留空"></label><label>温度<input name="temperature" type="number" min="0" max="2" step="0.1"></label><label>最大输出 Token<input name="max_output_tokens" type="number" min="1" max="8192"></label></div><p class="form-help">密钥仅保存在本机配置文件中，不会在页面回显。</p><div class="form-actions"><button class="primary" type="submit">保存模型配置</button></div></form></article>
         </section>
 
         <section id="page-tasks" class="page">
@@ -90,9 +131,11 @@
           <div class="page-heading"><div><h1>记忆</h1><p>查看原始对话，核对和更正长期记忆。</p></div><button id="memory-refresh" class="secondary" type="button">刷新</button></div>
           <details id="history-panel" class="panel history-panel">
             <summary>原始对话记录</summary>
+            <div class="memory-bulk-toolbar"><div><strong>原始记录管理</strong><p>多选删除或清空原始问答；长期记忆和角色设定单独保留。</p></div><div class="memory-bulk-actions"><span id="history-selection-count">已选 0 条</span><button id="history-select-all" class="secondary" type="button" disabled>全选已加载</button><button id="history-delete-selected" class="danger" type="button" disabled>删除所选</button><button id="history-clear-all" class="danger" type="button" disabled>清空全部原始记录</button></div></div>
             <div id="history-list" aria-live="polite"></div>
             <button id="history-more" class="secondary hidden" type="button">加载更早的对话</button>
           </details>
+          <div class="memory-bulk-toolbar"><div><strong>批量整理</strong><p>可多选删除或清空当前角色的长期记忆；原始对话保留。</p></div><div class="memory-bulk-actions"><span id="memory-selection-count">已选 0 条</span><button id="memory-select-all" class="secondary" type="button">全选筛选结果</button><button id="memory-delete-selected" class="danger" type="button" disabled>删除所选</button><button id="memory-clear-all" class="danger" type="button" disabled>清空全部记忆</button></div></div>
           <div class="memory-layout"><div class="panel memory-list-panel"><div class="panel-heading"><h2>记忆列表</h2><span id="memory-count" class="muted">0 条</span></div><div class="memory-filters"><input id="memory-search" type="search" placeholder="搜索记忆" aria-label="搜索记忆"><select id="memory-status-filter" aria-label="筛选记忆状态"><option value="">全部状态</option><option value="active">有效</option><option value="candidate">待核对</option><option value="disputed">有争议</option><option value="open">进行中</option><option value="resolved">已结束</option></select></div><div id="memory-list" class="memory-list"><div class="empty">暂无记忆</div></div></div><div class="panel memory-detail-panel"><div class="panel-heading"><h2>记忆详情</h2></div><div id="memory-empty" class="empty">从左侧选择一条记忆</div><div id="memory-detail" class="hidden"><div id="memory-meta" class="memory-meta"></div><p id="memory-content" class="memory-content"></p><h3>来源原话</h3><div id="memory-sources" class="source-list"></div><form id="memory-organize-form" class="form-grid"><label>类别<input id="memory-category" maxlength="40" list="memory-category-options" placeholder="选择或输入类别"></label><datalist id="memory-category-options"></datalist><label>记忆类型<select id="memory-kind"><option value="daily_fragment">日常片段</option><option value="interest">兴趣</option><option value="user_fact">用户事实</option><option value="episode">普通事件</option><option value="important_event">重要事件</option><option value="shared_experience">共同经历</option><option value="plan">计划</option></select></label><label id="memory-confirm-label" class="memory-check hidden"><input id="memory-confirm" type="checkbox"> 已核对来源，确认这条记忆</label><div class="button-row"><button class="primary" type="submit">保存分类与状态</button></div></form><form id="memory-correct-form" class="form-grid memory-action"><label>编辑记忆内容<textarea id="memory-correction" rows="3" maxlength="300" required></textarea></label><div class="button-row"><button class="secondary" type="submit">保存内容更正</button></div></form><div class="memory-action form-grid"><label>合并重复记忆<select id="memory-merge-source"><option value="">选择要并入的记忆</option></select></label><div class="button-row"><button id="memory-merge" class="secondary" type="button">合并并保留来源</button><button id="memory-forget" class="danger" type="button">停止使用这条记忆</button></div></div></div></div></div>
         </section>
 
@@ -105,6 +148,12 @@
       </main>
     </div>
   </div>
+  <dialog id="character-import-dialog" class="character-import-dialog" aria-labelledby="character-import-title">
+    <div class="character-import-dialog-content"><div class="character-import-dialog-heading"><div><p class="eyebrow">导入预览</p><h2 id="character-import-title">核对角色设定差异</h2><p>可修改建议内容，也可取消勾选不想替换的栏目。</p></div><button id="character-import-close" class="icon-button" type="button" aria-label="关闭预览">×</button></div>
+      <div id="character-import-diffs" class="character-import-diffs"></div>
+      <div class="character-import-dialog-actions"><button id="character-import-cancel" class="secondary" type="button">取消</button><button id="character-import-confirm" class="primary" type="button">确认替换到表单</button></div>
+    </div>
+  </dialog>
   <div id="toast" class="toast hidden" role="status"></div>
 </body>
 </html>

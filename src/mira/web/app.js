@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const state = { csrf: '', setup: false, page: 'overview', data: null, memories: [], selected: null, onboardTimer: null, logTab: 'runtime', logTimer: null, runtimeLines: [] };
+const state = { csrf: '', setup: false, page: 'overview', data: null, memories: [], selected: null, selectedMemoryIds: new Set(), memoryDeleting: false, onboardTimer: null, logTab: 'runtime', logTimer: null, runtimeLines: [] };
 const pageNames = {overview:'总览',bot:'机器人接入',character:'角色与模型',tasks:'定时任务',memory:'记忆',logs:'日志'};
 const statuses = {connected:'已连接',connecting:'正在连接',reconnecting:'正在重连',disconnected:'未连接',error:'连接错误'};
 const logCategories = {qq:'QQ 连接',chat:'私聊',proactive:'主动联系',scheduled:'定时任务',worker:'后台任务',memory:'记忆',admin:'管理端',model:'模型',character:'角色'};
@@ -21,8 +21,19 @@ const errors = {
   qq_gateway_failed:'获取 QQ 网关地址失败，请稍后重试。',
   qq_websocket_failed:'启动 QQ 长连接失败，请稍后重试。',
   invalid_character:'请完整填写角色设定。',character_id_mismatch:'角色 ID 已固定，不能更改。',
+  invalid_character_description:'请粘贴不超过 4000 字的完整描述。',
+  invalid_character_analysis:'模型未返回可用的分栏结果，请调整描述后重试。',
+  invalid_settings:'请先在页面最下方保存模型配置。',
+  provider_connection_error:'模型连接失败，请检查模型配置和网络。',
+  provider_timeout:'模型分析超时，请稍后重试。',
+  provider_http_error:'模型服务返回错误，请检查模型配置。',
+  rate_limited:'模型请求过于频繁，请稍后重试。',
+  incomplete_response:'模型输出被截断，请缩短描述后重试。',
   invalid_model_settings:'请检查模型地址、温度和输出上限。',invalid_memory_correction:'请填写不超过 300 字的更正内容。',
   memory_not_found:'这条记忆已不存在，请刷新列表。',
+  raw_history_not_found:'原始记录已不存在，请刷新列表。',
+  raw_history_busy:'对话仍在处理中，请等回复完成后再清理原始记录。',
+  raw_history_deleted:'这条原始记录已删除。',
   invalid_memory_organization:'类别或类型无效。',invalid_memory_confirmation:'这条记忆的表达性质需要先核对并更正内容，才能确认。',
   invalid_memory_merge:'只能合并同一类型、表达性质相同的已确认记忆。',
   invalid_scheduled_task:'请填写有效的任务目标和发送文字。',invalid_scheduled_time:'请设置未来一年内的具体时间。',
@@ -31,6 +42,7 @@ const errors = {
 };
 const memoryKinds={daily_fragment:'日常片段',interest:'兴趣',user_fact:'用户事实',episode:'普通事件',important_event:'重要事件',shared_experience:'共同经历',plan:'计划'};
 const memoryStatuses={active:'有效',candidate:'待核对',disputed:'有争议',open:'进行中',resolved:'已结束'};
+const characterFieldNames={display_name:'显示名称',background:'角色背景',appearance:'外在印象',history:'成长与过往',personality:'核心性格',motivation:'核心动机',traits:'性格张力与弱点',interests:'兴趣与习惯',speaking_style:'说话方式',relationship:'关系起点与距离',emotional_style:'情绪表达与分歧',boundaries:'相处原则',experience_rules:'经历与成长规则',character_card:'其他补充设定'};
 
 async function request(path, method='GET', body=null, auth=true) {
   const headers = {};
@@ -48,6 +60,44 @@ async function request(path, method='GET', body=null, auth=true) {
 function toast(message, error=false) {
   const node=$('toast'); node.textContent=message; node.classList.toggle('error',error); node.classList.remove('hidden');
   clearTimeout(toast.timer); toast.timer=setTimeout(()=>node.classList.add('hidden'),4200);
+}
+function showCharacterImportDiff(fields) {
+  const form=$('character-form'), list=$('character-import-diffs');
+  list.replaceChildren();
+  for(const [field,label] of Object.entries(characterFieldNames)) {
+    const proposed=fields?.[field];
+    if(typeof proposed!=='string'||!proposed.trim()||!form.elements[field])continue;
+    const current=form.elements[field].value.trim();
+    if(current===proposed.trim())continue;
+    const row=document.createElement('article'); row.className='character-diff'; row.dataset.field=field;
+    const heading=document.createElement('label'); heading.className='character-diff-heading';
+    const check=document.createElement('input'); check.type='checkbox'; check.checked=true;
+    const name=document.createElement('strong'); name.textContent=label;
+    heading.append(check,name); row.append(heading);
+    const columns=document.createElement('div'); columns.className='character-diff-columns';
+    const before=document.createElement('div'); before.className='character-diff-side';
+    const beforeLabel=document.createElement('span'); beforeLabel.textContent='当前内容';
+    const oldValue=document.createElement('p'); oldValue.textContent=current||'未填写';
+    before.append(beforeLabel,oldValue);
+    const after=document.createElement('label'); after.className='character-diff-side character-diff-proposal';
+    const afterLabel=document.createElement('span'); afterLabel.textContent='建议内容 · 可编辑';
+    const edit=document.createElement('textarea'); edit.value=proposed; edit.rows=3;
+    edit.maxLength=field==='character_card'?4000:2000;
+    after.append(afterLabel,edit); columns.append(before,after); row.append(columns); list.append(row);
+  }
+  if(!list.childElementCount){toast('分析结果与当前设定一致');return;}
+  $('character-import-dialog').showModal();
+}
+
+function confirmCharacterImport() {
+  const form=$('character-form'); let count=0;
+  for(const row of $('character-import-diffs').children) {
+    if(!row.querySelector('input[type="checkbox"]').checked)continue;
+    form.elements[row.dataset.field].value=row.querySelector('textarea').value.trim();
+    count++;
+  }
+  $('character-import-dialog').close();
+  toast(count?`已替换 ${count} 项到表单，请核对后保存`:'未替换任何栏目');
 }
 function showAuth(setup) {
   state.setup=setup; $('auth').classList.remove('hidden'); $('shell').classList.add('hidden');
@@ -127,6 +177,19 @@ function renderTaskList(id,items,emptyText) {
 }const expandedMemoryCategories = new Set();
 let historyCursor = null;
 let historyRequest = 0;
+let historyTotal = 0;
+let historyDeleting = false;
+const loadedHistoryIds = new Set();
+const selectedHistoryIds = new Set();
+function updateHistorySelectionControls() {
+  const ids=[...loadedHistoryIds];
+  const allSelected=ids.length>0&&ids.every(id=>selectedHistoryIds.has(id));
+  $('history-selection-count').textContent=`已选 ${selectedHistoryIds.size} 条 · 共 ${historyTotal} 条`;
+  $('history-select-all').textContent=allSelected?'取消选择已加载':'全选已加载';
+  $('history-select-all').disabled=historyDeleting||!ids.length;
+  $('history-delete-selected').disabled=historyDeleting||!selectedHistoryIds.size;
+  $('history-clear-all').disabled=historyDeleting||!historyTotal;
+}
 function refreshMemoryPage() {
   expandedMemoryCategories.clear();
   loadMemories();
@@ -137,34 +200,49 @@ async function loadHistory(before = null) {
   const list = $('history-list'), more = $('history-more');
   more.disabled = true;
   if (before === null) {
+    loadedHistoryIds.clear();selectedHistoryIds.clear();historyTotal=0;
+    updateHistorySelectionControls();
     list.textContent = '正在读取对话…';
     more.classList.add('hidden');
   }
   try {
     const data = await request('/api/conversations' + (before === null ? '' : '?before=' + before));
     if (version !== historyRequest) return;
+    historyTotal=data.total||0;
     if (before === null) list.replaceChildren();
     if (!data.items.length && !list.childElementCount) list.textContent = '暂无原始对话';
     for (const item of data.items) {
       const turn = document.createElement('article');
       turn.className = 'history-turn';
+      const check=document.createElement('input');check.type='checkbox';check.className='memory-select';
+      check.dataset.historyId=item.id;
+      check.checked=selectedHistoryIds.has(item.id);
+      check.setAttribute('aria-label',`选择原始对话：${item.user_text.slice(0,60)}`);
+      check.addEventListener('change',()=>{
+        if(check.checked)selectedHistoryIds.add(item.id);else selectedHistoryIds.delete(item.id);
+        updateHistorySelectionControls();
+      });
+      const content=document.createElement('div');
       const meta = document.createElement('small');
-      const status = item.suppressed ? '已停止用于记忆' : item.job_error ? '整理待重试' :
+      const status = item.suppressed ? '已停止用于记忆' : item.context_hidden ? '已退出对话上下文' : item.job_error ? '整理待重试' :
         item.job_status === 'completed' ? '已整理' : item.job_status === 'pending' ? '待整理' :
         item.status === 'failed' ? '回复失败' : '处理中';
       meta.textContent = new Date(item.occurred_at).toLocaleString('zh-CN') + ' · ' + status;
-      turn.append(meta);
+      content.append(meta);
       for (const [label, text] of [['用户', item.user_text], ['角色', item.reply]]) {
         if (text === null) continue;
         const name = document.createElement('strong'), body = document.createElement('p');
         name.textContent = label;
         body.textContent = text;
-        turn.append(name, body);
+        content.append(name, body);
       }
+      turn.append(check,content);
+      loadedHistoryIds.add(item.id);
       list.append(turn);
     }
     historyCursor = data.next_before;
     more.classList.toggle('hidden', historyCursor === null);
+    updateHistorySelectionControls();
   } catch (error) {
     if (version === historyRequest) {
       if (before === null) list.textContent = '读取失败，请刷新重试';
@@ -173,6 +251,21 @@ async function loadHistory(before = null) {
   } finally {
     if (version === historyRequest) more.disabled = false;
   }
+}
+async function deleteHistory(clearAll) {
+  const ids=[...selectedHistoryIds];
+  const count=clearAll?historyTotal:ids.length;
+  if(!count)return;
+  const action=clearAll?`清空当前角色的全部 ${count} 条原始对话`:`删除所选的 ${count} 条原始对话`;
+  if(!confirm(`${action}？\n原始问答正文和对话过程快照会被移除；长期记忆、记忆来源片段、角色设定及已创建的定时任务仍保留，需分别清理。此操作不能在页面撤销。`))return;
+  historyDeleting=true;updateHistorySelectionControls();
+  try{
+    const result=await request(clearAll?'/api/conversations/clear':'/api/conversations/bulk-delete','POST',clearAll?null:{ids});
+    await loadHistory();await loadMemories();await refreshState();
+    if(state.selected)await selectMemory(state.selected);
+    toast(clearAll?`已清空原始对话（${result.deleted} 条）`:`已删除 ${result.deleted} 条原始对话`);
+  }catch(error){toast(error.message,true);}
+  finally{historyDeleting=false;updateHistorySelectionControls();}
 }
 function textLine(container,label,value) {
   const line=document.createElement('div'); line.className='detail-item';
@@ -202,6 +295,13 @@ async function refreshState(fillForms=false) {
     textLine($('overview-character'),'角色名称',character?.display_name);
     textLine($('overview-character'),'角色 ID',character?.character_id);
     textLine($('overview-character'),'模型',data.model.model||'未配置');
+    const revisions=$('character-revisions'); revisions.replaceChildren();
+    for(const revision of data.character_revisions||[]) {
+      const when=new Date(revision.created_at).toLocaleString('zh-CN');
+      textLine(revisions,`${when} · ${characterFieldNames[revision.field]||revision.field}${revision.active?'':'（已取代）'}`,revision.value||'已清除');
+      if(revision.evidence) textLine(revisions,'依据原话',revision.evidence);
+    }
+    if(!revisions.childElementCount) revisions.textContent='暂无自动调整记录';
     $('bot-details').replaceChildren();
     textLine($('bot-details'),'AppID',bot.app_id);
     textLine($('bot-details'),'密钥',bot.has_secret?'已保存':'未设置');
@@ -219,8 +319,10 @@ async function refreshState(fillForms=false) {
       bf.elements.allowed_user_id.value=bot.allowed_user_id||'';
       bf.elements.secret.placeholder=bot.has_secret?'已保存，留空则不修改':'请输入 AppSecret';
       const cf=$('character-form');
+      for(const field of ['appearance','history','motivation','traits','interests','relationship','emotional_style','experience_rules','character_card']) cf.elements[field].value='';
       if(character) Object.keys(character).forEach(key=>{if(cf.elements[key]) cf.elements[key].value=character[key];});
       if(character) cf.elements.character_id.readOnly=true;
+      $('legacy-card-details').open=Boolean(character?.character_card||$('character-import-source').value.trim());
       const mf=$('model-form'); mf.elements.base_url.value=data.model.base_url||'';
       mf.elements.model.value=data.model.model||''; mf.elements.temperature.value=data.model.temperature;
       mf.elements.max_output_tokens.value=data.model.max_output_tokens;
@@ -232,6 +334,7 @@ async function refreshState(fillForms=false) {
 async function loadMemories() {
   try {
     const data=await request('/api/memories'); state.memories=data.items;
+    state.selectedMemoryIds=new Set([...state.selectedMemoryIds].filter(id=>data.items.some(item=>item.id===id)));
     $('memory-count').textContent=`${data.items.length} 条`;
     const categories=[...new Set(data.items.map(item=>item.category).filter(Boolean))];
     $('memory-category-options').replaceChildren();
@@ -240,8 +343,7 @@ async function loadMemories() {
     if(state.selected&&!data.items.some(item=>item.id===state.selected)) {state.selected=null;$('memory-detail').classList.add('hidden');$('memory-empty').classList.remove('hidden');}
   } catch(error) {toast(error.message,true);}
 }
-function renderMemories() {
-    const list=$('memory-list'); list.replaceChildren();
+function filteredMemoryGroups() {
     const search=$('memory-search').value.trim().toLocaleLowerCase();
     const filter=$('memory-status-filter').value;
     const groups=new Map();
@@ -252,17 +354,36 @@ function renderMemories() {
       if(!groups.has(category)) groups.set(category,[]);
       groups.get(category).push(item);
     }
+    return groups;
+}
+function updateMemorySelectionControls(groups=filteredMemoryGroups()) {
+    const resultIds=[...groups.values()].flat().map(item=>item.id);
+    const allSelected=resultIds.length>0&&resultIds.every(id=>state.selectedMemoryIds.has(id));
+    $('memory-selection-count').textContent=`已选 ${state.selectedMemoryIds.size} 条`;
+    $('memory-select-all').textContent=allSelected?'取消选择筛选结果':'全选筛选结果';
+    $('memory-select-all').disabled=state.memoryDeleting||!resultIds.length;
+    $('memory-delete-selected').disabled=state.memoryDeleting||!state.selectedMemoryIds.size;
+    $('memory-clear-all').disabled=state.memoryDeleting||!state.data?.character;
+}
+function renderMemories() {
+    const list=$('memory-list'); list.replaceChildren();
+    const groups=filteredMemoryGroups();
+    updateMemorySelectionControls(groups);
     if(!groups.size) {const empty=document.createElement('div');empty.className='empty';empty.textContent='没有符合条件的记忆';list.append(empty);return;}
     for(const [category,items] of [...groups].sort(([a],[b])=>a.localeCompare(b,'zh-CN'))) {
       const expanded=expandedMemoryCategories.has(category);
       const visible=expanded?items:items.slice(0,5);
       const heading=document.createElement('h3');heading.className='memory-group';heading.textContent=`${category} · ${items.length}`;list.append(heading);
       for(const item of visible) {
+      const row=document.createElement('div');row.className='memory-row';
+      const check=document.createElement('input');check.type='checkbox';check.className='memory-select';check.checked=state.selectedMemoryIds.has(item.id);
+      check.setAttribute('aria-label',`选择记忆：${item.content.slice(0,60)}`);
+      check.addEventListener('change',()=>{if(check.checked)state.selectedMemoryIds.add(item.id);else state.selectedMemoryIds.delete(item.id);updateMemorySelectionControls();});
       const button=document.createElement('button');button.className='memory-item'+(item.id===state.selected?' selected':'');button.type='button';
       button.dataset.memoryId=item.id;
       const title=document.createElement('strong');title.textContent=item.content;
       const meta=document.createElement('span');meta.textContent=`${memoryKinds[item.kind]||item.kind} · ${memoryStatuses[item.status]||item.status} · ${new Date(item.occurred_at).toLocaleDateString('zh-CN')}`;
-      button.append(title,meta);button.addEventListener('click',()=>selectMemory(item.id));list.append(button);
+      button.append(title,meta);button.addEventListener('click',()=>selectMemory(item.id));row.append(check,button);list.append(row);
       }
       if(items.length>5) {
         const toggle=document.createElement('button');toggle.type='button';toggle.className='secondary memory-expand';
@@ -275,6 +396,21 @@ function renderMemories() {
         list.append(toggle);
       }
     }
+}
+async function deleteMemories(clearAll) {
+  const ids=[...state.selectedMemoryIds];
+  const count=clearAll?state.memories.length:ids.length;
+  if(!clearAll&&!count)return;
+  const action=clearAll?`清空当前角色的全部长期记忆（当前 ${count} 条）`:`删除所选的 ${count} 条记忆`;
+  if(!confirm(`${action}？\n原始对话和角色设定会保留；这些记忆将不再用于回复。此操作不能在页面撤销。`))return;
+  state.memoryDeleting=true;updateMemorySelectionControls();
+  try{
+    const result=await request(clearAll?'/api/memories/clear':'/api/memories/bulk-delete','POST',clearAll?null:{ids});
+    state.selectedMemoryIds.clear();
+    await loadMemories();await refreshState();
+    toast(clearAll?`已清空记忆（移除 ${result.deleted} 条）`:`已删除 ${result.deleted} 条记忆`);
+  }catch(error){toast(error.message,true);}
+  finally{state.memoryDeleting=false;updateMemorySelectionControls();}
 }
 async function selectMemory(id) {
   state.selected=id;const item=state.memories.find(row=>row.id===id);if(!item)return;
@@ -398,6 +534,17 @@ function wireEvents() {
   $('bind-pending').addEventListener('click',async()=>{const user=state.data.bot.pending_user;if(!user)return;try{await request('/api/bot/bind','POST',{user_id:user.user_id});toast('私聊账号已绑定');await refreshState(true);}catch(error){toast(error.message,true);}});
   $('onboard-start').addEventListener('click',async()=>{const replace=Boolean(state.data?.bot.app_id);if(replace&&!confirm('扫码接入会替换当前机器人连接，角色和记忆会保留。继续吗？'))return;try{await request('/api/onboard/start','POST',{replace});$('onboard-progress').classList.remove('hidden');await pollOnboard();}catch(error){toast(error.message,true);}});
   $('character-form').addEventListener('submit',async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(event.target));try{await request('/api/character','POST',data);toast('角色设定已保存');await refreshState(true);}catch(error){toast(error.message,true);}});
+  $('character-analyze').addEventListener('click',async()=>{
+    const description=$('character-import-source').value.trim();
+    if(!description){toast('请先粘贴完整人物描述',true);return;}
+    const button=$('character-analyze'); button.disabled=true; button.textContent='正在分析…';
+    try{const result=await request('/api/character/analyze','POST',{description});showCharacterImportDiff(result.fields);}
+    catch(error){toast(error.message,true);}
+    finally{button.disabled=false;button.textContent='分析并查看差异';}
+  });
+  $('character-import-close').addEventListener('click',()=>$('character-import-dialog').close());
+  $('character-import-cancel').addEventListener('click',()=>$('character-import-dialog').close());
+  $('character-import-confirm').addEventListener('click',confirmCharacterImport);
   $('model-form').addEventListener('submit',async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(event.target));try{await request('/api/model','POST',data);event.target.elements.api_key.value='';toast('模型配置已保存');await refreshState(true);}catch(error){toast(error.message,true);}});
   $('task-kind').addEventListener('change',toggleTaskKind);toggleTaskKind();
   $('task-recurrence').addEventListener('change',toggleTaskRecurrence);toggleTaskRecurrence();
@@ -420,10 +567,28 @@ function wireEvents() {
   $('memory-refresh').addEventListener('click',refreshMemoryPage);$('logs-refresh').addEventListener('click',loadLogs);
   $('memory-search').addEventListener('input',()=>{expandedMemoryCategories.clear();renderMemories();});
   $('memory-status-filter').addEventListener('change',()=>{expandedMemoryCategories.clear();renderMemories();});
+  $('memory-select-all').addEventListener('click',()=>{
+    const ids=[...filteredMemoryGroups().values()].flat().map(item=>item.id);
+    const allSelected=ids.every(id=>state.selectedMemoryIds.has(id));
+    for(const id of ids){if(allSelected)state.selectedMemoryIds.delete(id);else state.selectedMemoryIds.add(id);}
+    renderMemories();
+  });
+  $('memory-delete-selected').addEventListener('click',()=>deleteMemories(false));
+  $('memory-clear-all').addEventListener('click',()=>deleteMemories(true));
   $('memory-organize-form').addEventListener('submit',async event=>{event.preventDefault();if(!state.selected)return;try{const id=state.selected;await request(`/api/memories/${encodeURIComponent(id)}/organize`,'POST',{category:$('memory-category').value.trim(),kind:$('memory-kind').value,confirm:$('memory-confirm').checked});toast('记忆已整理');await loadMemories();await selectMemory(id);await refreshState();}catch(error){toast(error.message,true);}});
   $('memory-merge').addEventListener('click',async()=>{const sourceId=$('memory-merge-source').value;if(!state.selected||!sourceId)return;const source=state.memories.find(item=>item.id===sourceId);if(!confirm(`把“${source.content}”并入当前记忆？两条来源都会保留，原记录将退出列表。`))return;try{const id=state.selected;await request(`/api/memories/${encodeURIComponent(id)}/merge`,'POST',{source_id:sourceId});toast('重复记忆已合并');await loadMemories();await selectMemory(id);await refreshState();}catch(error){toast(error.message,true);}});
   $('history-panel').addEventListener('toggle',()=>{if ($('history-panel').open) loadHistory();});
   $('history-more').addEventListener('click',()=>loadHistory(historyCursor));
+  $('history-select-all').addEventListener('click',()=>{
+    const ids=[...loadedHistoryIds];const allSelected=ids.every(id=>selectedHistoryIds.has(id));
+    for(const id of ids){if(allSelected)selectedHistoryIds.delete(id);else selectedHistoryIds.add(id);}
+    document.querySelectorAll('.history-turn .memory-select').forEach(check=>{
+      check.checked=selectedHistoryIds.has(check.dataset.historyId);
+    });
+    updateHistorySelectionControls();
+  });
+  $('history-delete-selected').addEventListener('click',()=>deleteHistory(false));
+  $('history-clear-all').addEventListener('click',()=>deleteHistory(true));
   $('runtime-tab').addEventListener('click',()=>showLogTab('runtime'));
   $('events-tab').addEventListener('click',()=>showLogTab('events'));
   $('runtime-refresh').addEventListener('click',loadRuntimeLogs);

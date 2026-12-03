@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from mira.config import load_settings
 from mira.models import MessageInput, MiraError
 from mira.memory_storage import MemoryRepository
 from mira.storage import ConversationRepository
+from mira.task_state import TaskStateStore
 from mira.server import create_app
 from mira.server import main as server_main
 from mira.standalone import EventLog, MiraRuntime
@@ -96,7 +98,9 @@ class ServerTests(unittest.TestCase):
         headers = self.login()
         character = {"character_id": "mira", "display_name": "Mira",
                      "personality": "温柔", "speaking_style": "简短",
-                     "background": "虚构角色", "boundaries": "尊重用户"}
+                     "background": "虚构角色", "boundaries": "尊重用户",
+                     "history": "曾在书店工作", "motivation": "记住具体的小事",
+                     "character_card": "【动机】认真理解用户。\n【经历】只记录有来源的共同故事。"}
         response = self.client.post("/api/character", headers=headers, json=character)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.client.get("/api/state").json()["character"], character)
@@ -145,6 +149,67 @@ class ServerTests(unittest.TestCase):
         last = self.client.get("/api/conversations", params={"before": page["next_before"]}).json()
         self.assertEqual([item["user_text"] for item in last["items"]], ["原话 0"])
         self.assertIsNone(last["next_before"])
+
+    def test_raw_history_bulk_delete_and_clear_keep_long_term_memory(self):
+        headers = self.login()
+        character = {"character_id": "mira", "display_name": "Mira", "personality": "温柔",
+                     "speaking_style": "自然", "background": "虚构", "boundaries": "尊重用户"}
+        self.client.post("/api/character", headers=headers, json=character)
+        repo = ConversationRepository(load_settings(self.root, require_model=False).database_path)
+        try:
+            repo.bind_character("mira", "test")
+            ids = []
+            for user_id, key, text in (
+                ("local-user", "first", "我喜欢蓝色，也喜欢散步"),
+                ("local-user", "second", "今天下雨了"),
+                ("other", "other", "其他用户的原话"),
+            ):
+                turn, _ = repo.create_or_get(MessageInput(
+                    user_id, "mira", "qq:test", key, text, "2026-11-26T12:00:00+00:00"
+                ))
+                attempt = repo.begin_attempt(turn["id"], "test", "test")
+                repo.finish(turn["id"], "completed", "test", "test", attempt, text="原始回复")
+                ids.append(turn["id"])
+            memory_id = MemoryRepository(repo).save_explicit(
+                repo.get_turn(ids[0]), "我喜欢蓝色", "interest"
+            )
+            repo.connection.execute(
+                "INSERT INTO task_runs (turn_id,status,messages_json,updated_at) "
+                "VALUES (?,'completed',?,?)",
+                (ids[1], json.dumps([{"content": "我喜欢蓝色"}]),
+                 "2026-11-26T12:00:00+00:00"),
+            )
+            repo.connection.commit()
+        finally:
+            repo.close()
+        page = self.client.get("/api/conversations").json()
+        self.assertEqual(page["total"], 2)
+        route = "/api/conversations/bulk-delete"
+        self.assertEqual(self.client.post(route, json={"ids": [ids[0]]}).status_code, 403)
+        self.assertEqual(self.client.post(
+            route, headers=headers, json={"ids": [ids[2]]}
+        ).json()["error"], "raw_history_not_found")
+        self.assertEqual(self.client.post(
+            route, headers=headers, json={"ids": [ids[0]]}
+        ).json()["deleted"], 1)
+        self.assertEqual(self.client.get("/api/conversations").json()["total"], 1)
+        self.assertEqual(len(self.client.get("/api/memories").json()["items"]), 1)
+        repo = ConversationRepository(load_settings(self.root, require_model=False).database_path)
+        try:
+            self.assertEqual(repo.user_message(ids[0])["text"], "")
+            self.assertEqual(repo.connection.execute(
+                "SELECT messages_json FROM task_runs WHERE turn_id=?", (ids[1],)
+            ).fetchone()[0], "[]")
+            self.assertEqual(repo.user_message(ids[2])["text"], "其他用户的原话")
+            self.assertEqual(MemoryRepository(repo).source_texts(
+                "local-user", "mira", memory_id
+            )[0]["text"], "我喜欢蓝色")
+        finally:
+            repo.close()
+        self.assertEqual(self.client.post(
+            "/api/conversations/clear", headers=headers
+        ).json()["deleted"], 1)
+        self.assertEqual(self.client.get("/api/conversations").json()["total"], 0)
 
     def test_memory_organization_requires_login_and_keeps_source(self):
         headers = self.login()
@@ -318,6 +383,132 @@ class QQConnectionTests(unittest.IsolatedAsyncioTestCase):
                          ("c2c", "user-1", "主动问候"))
         await self.runtime.qq.disconnect()
         self.assertTrue(FakeQQApi.instances[0].http_client.is_closed)
+
+    async def test_slow_reply_gets_acknowledgement_before_final_message(self):
+        await self.runtime.qq.connect()
+        self.runtime.config.save_bot("123456", allowed_user_id="user-1")
+        event = SimpleNamespace(chat_scope="c2c", content="做一份攻略",
+                                user_id="user-1", user_name="小墨",
+                                chat_id="chat-1", message_id="slow-1",
+                                timestamp="2026-11-26T01:00:00Z")
+
+        def slow_reply(*_):
+            time.sleep(0.05)
+            return "攻略已完成", False
+
+        with patch("mira.standalone.CHAT_ACK_SECONDS", 0.01), \
+             patch("mira.standalone.EventParser") as parser, \
+             patch.object(self.runtime.qq, "_handle_message", side_effect=slow_reply):
+            parser.return_value.parse.return_value = event
+            await self.runtime.qq.on_message("C2C_MESSAGE_CREATE", {})
+        sent = FakeQQApi.instances[0].sent
+        self.assertEqual([item[2]["content"] for item in sent],
+                         ["收到，我正在处理，完成后回复你。", "攻略已完成"])
+        self.assertNotIn("msg_id", sent[1][2])
+
+    async def test_running_task_answers_status_and_cancel_messages(self):
+        await self.runtime.qq.connect()
+        self.runtime.config.save_bot("123456", allowed_user_id="user-1")
+        settings = load_settings(self.runtime.root, require_model=False)
+        repository = ConversationRepository(settings.database_path)
+        try:
+            repository.bind_character("mira", "character.json")
+            turn, _ = repository.create_or_get(MessageInput(
+                "local-user", "mira", "qq:123456", "work-1", "做一份攻略",
+                datetime.now(timezone.utc).isoformat(),
+            ))
+            state = TaskStateStore(repository)
+            state.start(turn["id"], [{"role": "user", "content": "做一份攻略"}])
+            state.set_todo(turn["id"], [{"id": "research", "outcome": "查到资料",
+                                        "status": "completed"},
+                                       {"id": "file", "outcome": "生成文件",
+                                        "status": "active"}])
+        finally:
+            repository.close()
+        event = SimpleNamespace(chat_scope="c2c", content="进度怎么样？",
+                                user_id="user-1", user_name="小墨",
+                                chat_id="chat-1", message_id="status-1",
+                                timestamp="2026-11-26T01:00:00Z")
+        with patch("mira.standalone.EventParser") as parser, \
+             patch.object(self.runtime.qq, "_handle_message") as handle:
+            parser.return_value.parse.return_value = event
+            await self.runtime.qq.on_message("C2C_MESSAGE_CREATE", {})
+            self.assertIn("查到资料", FakeQQApi.instances[0].sent[-1][2])
+            self.assertIn("生成文件", FakeQQApi.instances[0].sent[-1][2])
+            await self.runtime.qq.on_message("C2C_MESSAGE_CREATE", {})
+            self.assertEqual(len(FakeQQApi.instances[0].sent), 1)
+            event.content = "取消任务"
+            event.message_id = "cancel-1"
+            await self.runtime.qq.on_message("C2C_MESSAGE_CREATE", {})
+            handle.assert_not_called()
+        repository = ConversationRepository(settings.database_path)
+        try:
+            self.assertTrue(TaskStateStore(repository).load(turn["id"])["cancel_requested"])
+        finally:
+            repository.close()
+
+    async def test_generated_file_uses_qq_media_delivery(self):
+        await self.runtime.qq.connect()
+        self.runtime.config.save_bot("123456", allowed_user_id="user-1")
+        test = self
+        event = SimpleNamespace(chat_scope="c2c", content="做一份攻略",
+                                user_id="user-1", user_name="小墨",
+                                chat_id="chat-1", message_id="file-1",
+                                timestamp="2026-11-26T01:00:00Z")
+
+        class FakeUploader:
+            def __init__(self, api, client):
+                self.api = api
+
+            async def upload(self, chat_type, chat_id, path, file_type, filename):
+                test.assertEqual((chat_type, chat_id), ("c2c", "user-1"))
+                test.assertEqual(filename, "攻略.md")
+                return "uploaded-file"
+
+        response = ("攻略已生成。", False,
+                    ({"filename": "攻略.md", "path": "C:\\tmp\\guide.md"},))
+        with patch("mira.standalone.EventParser") as parser, \
+             patch("mira.standalone.MediaUploader", FakeUploader), \
+             patch.object(self.runtime.qq, "_handle_message", return_value=response):
+            parser.return_value.parse.return_value = event
+            await self.runtime.qq.on_message("C2C_MESSAGE_CREATE", {})
+        sent = FakeQQApi.instances[0].sent
+        self.assertEqual(sent[1][2]["msg_type"], 7)
+        self.assertEqual(sent[1][2]["media"]["file_info"], "uploaded-file")
+
+    async def test_qq_outbound_is_claimed_once(self):
+        await self.runtime.qq.connect()
+        settings = load_settings(self.runtime.root, require_model=False)
+        repository = ConversationRepository(settings.database_path)
+        try:
+            repository.bind_character("mira", "character.json")
+            turn, _ = repository.create_or_get(MessageInput(
+                "local-user", "mira", "qq:123456", "once-1", "你好",
+                datetime.now(timezone.utc).isoformat(),
+            ))
+            attempt = repository.begin_attempt(turn["id"], "fake", "fake")
+            repository.finish(turn["id"], "completed", "fake", "fake", attempt,
+                              text="完成")
+            TaskStateStore(repository).queue_outbound(turn["id"], [])
+            turn_id = turn["id"]
+        finally:
+            repository.close()
+        await self.runtime.qq._send_task_result(
+            "chat-1", "user-1", "完成", False, (), None, turn_id,
+        )
+        await self.runtime.qq._send_task_result(
+            "chat-1", "user-1", "完成", False, (), None, turn_id,
+        )
+        self.assertEqual(len(FakeQQApi.instances[0].sent), 1)
+        repository = ConversationRepository(settings.database_path)
+        try:
+            status = repository.connection.execute(
+                "SELECT status FROM task_outbound WHERE turn_id=? AND part='text'",
+                (turn_id,),
+            ).fetchone()[0]
+            self.assertEqual(status, "submitted")
+        finally:
+            repository.close()
 
     async def test_gateway_failure_is_visible_and_closes_http_client(self):
         with patch.object(FakeQQApi, "get_gateway_url",

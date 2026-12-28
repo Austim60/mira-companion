@@ -581,6 +581,23 @@ class ConversationTests(unittest.TestCase):
         self.service.handle_message(self.message("3", "可以恢复主动联系了"))
         self.assertFalse(self.service.is_contact_paused("user", "mira"))
 
+    def test_explicit_resume_applies_when_model_skips_tool(self):
+        self.service.prepare()
+        self.repository.set_contact_pause("user", "mira", None, "test")
+        self.provider.reply = "好，主动联系恢复了。"
+        result = self.service.handle_message(self.message("resume", "可以恢复主动联系了。"))
+        self.assertEqual(result.text, "主动联系已恢复。")
+        self.assertFalse(self.service.is_contact_paused("user", "mira"))
+        self.assertEqual(self.repository.connection.execute(
+            "SELECT source FROM contact_pauses WHERE user_id='user' AND character_id='mira'"
+        ).fetchone()[0], "model:" + result.turn_id)
+
+    def test_negated_resume_does_not_remove_pause(self):
+        self.service.prepare()
+        self.repository.set_contact_pause("user", "mira", None, "test")
+        self.service.handle_message(self.message("no-resume", "暂时不要恢复主动联系。"))
+        self.assertTrue(self.service.is_contact_paused("user", "mira"))
+
     def test_cross_day_history_has_message_times(self):
         first = replace(self.message("1", "今天下午三点面试"),
                         occurred_at="2026-11-18T15:00:00+08:00")

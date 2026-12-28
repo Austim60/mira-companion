@@ -46,7 +46,7 @@ class ScheduledTaskService:
             missed_policy = "latest" if recurrence == "weekly" else "skip"
         if missed_policy not in {"skip", "latest"} or (origin == "model_plan" and recurrence != "once"):
             raise MiraError("invalid_scheduled_task")
-        if recurrence == "once" and (missed_policy != "skip" or timezone_name is not None):
+        if recurrence == "once" and missed_policy != "skip":
             raise MiraError("invalid_scheduled_task")
         if timezone_name is not None:
             try:

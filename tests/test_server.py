@@ -406,6 +406,38 @@ class QQConnectionTests(unittest.IsolatedAsyncioTestCase):
                          ["收到，我正在处理，完成后回复你。", "攻略已完成"])
         self.assertNotIn("msg_id", sent[1][2])
 
+    async def test_duplicate_qq_message_id_does_not_reply_again(self):
+        await self.runtime.qq.connect()
+        self.runtime.config.save_bot("123456", allowed_user_id="user-1")
+        character_path = Path(self.temp.name) / "configs" / "character.json"
+        character_path.parent.mkdir()
+        character_path.write_text(json.dumps({
+            "character_id": "mira", "display_name": "Mira", "personality": "温柔",
+            "speaking_style": "简短", "background": "虚构", "boundaries": "尊重用户",
+        }, ensure_ascii=False), encoding="utf-8")
+        settings = load_settings(self.runtime.root, require_model=False)
+        repository = ConversationRepository(settings.database_path)
+        try:
+            repository.bind_character("mira", str(character_path))
+            turn, _ = repository.create_or_get(MessageInput(
+                "local-user", "mira", "qq:123456", "duplicate-1", "你好",
+                datetime.now(timezone.utc).isoformat(),
+            ))
+            attempt = repository.begin_attempt(turn["id"], "fake", "fake")
+            repository.finish(turn["id"], "completed", "fake", "fake", attempt,
+                              text="已经回复")
+        finally:
+            repository.close()
+        event = SimpleNamespace(chat_scope="c2c", content="你好", user_id="user-1",
+                                user_name="小墨", chat_id="chat-1",
+                                message_id="duplicate-1",
+                                timestamp="2026-11-26T01:00:00Z")
+        with patch("mira.standalone.EventParser") as parser, \
+             patch("mira.standalone.load_settings", return_value=settings):
+            parser.return_value.parse.return_value = event
+            await self.runtime.qq.on_message("C2C_MESSAGE_CREATE", {})
+        self.assertEqual(FakeQQApi.instances[0].sent, [])
+
     async def test_running_task_answers_status_and_cancel_messages(self):
         await self.runtime.qq.connect()
         self.runtime.config.save_bot("123456", allowed_user_id="user-1")
@@ -509,6 +541,46 @@ class QQConnectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, "submitted")
         finally:
             repository.close()
+
+    async def test_qq_uncertain_text_send_is_not_retried_after_recovery(self):
+        await self.runtime.qq.connect()
+        settings = load_settings(self.runtime.root, require_model=False)
+        repository = ConversationRepository(settings.database_path)
+        try:
+            repository.bind_character("mira", "character.json")
+            turn, _ = repository.create_or_get(MessageInput(
+                "local-user", "mira", "qq:123456", "uncertain-1", "你好",
+                datetime.now(timezone.utc).isoformat(),
+            ))
+            attempt = repository.begin_attempt(turn["id"], "fake", "fake")
+            repository.finish(turn["id"], "completed", "fake", "fake", attempt,
+                              text="完成")
+            TaskStateStore(repository).queue_outbound(turn["id"], [])
+            turn_id = turn["id"]
+        finally:
+            repository.close()
+        with patch.object(FakeQQApi.instances[0], "post_c2c_message",
+                          side_effect=OSError("send result unknown")):
+            with self.assertRaises(OSError):
+                await self.runtime.qq._send_task_result(
+                    "chat-1", "user-1", "完成", False, (), None, turn_id,
+                )
+        repository = ConversationRepository(settings.database_path)
+        try:
+            repository.recover_pending()
+            self.assertEqual(repository.connection.execute(
+                "SELECT status FROM task_outbound WHERE turn_id=? AND part='text'",
+                (turn_id,),
+            ).fetchone()[0], "unknown")
+            self.assertEqual(repository.pending_outbound_turns(
+                "local-user", "mira", "qq:"
+            ), [])
+        finally:
+            repository.close()
+        await self.runtime.qq._send_task_result(
+            "chat-1", "user-1", "完成", False, (), None, turn_id,
+        )
+        self.assertEqual(FakeQQApi.instances[0].sent, [])
 
     async def test_gateway_failure_is_visible_and_closes_http_client(self):
         with patch.object(FakeQQApi, "get_gateway_url",

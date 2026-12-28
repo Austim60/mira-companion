@@ -19,6 +19,9 @@ FILE_REQUEST = re.compile(
     re.IGNORECASE,
 )
 FILE_FORMAT = re.compile(r"\b(?:PDF|DOCX|Markdown|TXT)\b|(?:\.md|\.txt)", re.IGNORECASE)
+RESUME_CONTACT_REQUEST = re.compile(
+    r"^\s*(?:可以|请|现在|帮我)?\s*恢复主动联系(?:了|吧)?[。！!?？\s]*$"
+)
 
 
 class ConversationService:
@@ -293,6 +296,21 @@ class ConversationService:
                                        self.settings.model, attempt, error_code="empty_response")
                 self.task_state.set_status(turn_id, "failed")
                 return self._result(self.repository.get_turn(turn_id))
+            # Keep an explicit resume request from being acknowledged without changing state.
+            if (RESUME_CONTACT_REQUEST.fullmatch(user_message["text"]) and
+                self.repository.get_contact_pause(
+                    turn["user_id"], turn["character_id"], datetime.now(timezone.utc)
+                ) is not None):
+                resumed = self._execute_tool(turn, {"function": {
+                    "name": "resume_contact", "arguments": "{}",
+                }})
+                if resumed != {"paused": False}:
+                    self.repository.finish(turn_id, "failed", "openai_compatible",
+                                           self.settings.model, attempt,
+                                           error_code=resumed.get("error", "contact_resume_failed"))
+                    self.task_state.set_status(turn_id, "failed")
+                    return self._result(self.repository.get_turn(turn_id))
+                text = "主动联系已恢复。"
             artifact_rows = [row for row in self.task_state.artifacts(turn_id)
                              if self.task_state.valid_artifact(turn_id, row["id"])]
             artifacts = tuple(row["path"] for row in artifact_rows)

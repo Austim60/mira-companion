@@ -200,6 +200,23 @@ class ScheduledTests(unittest.TestCase):
         self.assertTrue(invoke("cancel_scheduled_task", {"id": created["id"]})["cancelled"])
         self.assertEqual(invoke("list_scheduled_tasks", {})["tasks"][0]["status"], "cancelled")
 
+    def test_one_shot_chat_request_accepts_matching_timezone_name(self):
+        now = datetime.now(timezone(timedelta(hours=8)))
+        turn, _ = self.repository.create_or_get(MessageInput(
+            "user", "mira", "qq:test", "once-with-zone",
+            "请在一小时后提醒我做测试", now.isoformat()
+        ))
+        conversation = ConversationService(self.settings, self.repository, self.provider)
+        result = conversation._execute_tool(turn, {"function": {
+            "name": "create_scheduled_task", "arguments": json.dumps({
+                "origin": "user_request", "kind": "fixed", "instruction": "做测试",
+                "run_at": (now + timedelta(hours=1)).isoformat(),
+                "fixed_text": "测试提醒", "recurrence": "once",
+                "timezone_name": "Asia/Shanghai",
+            }, ensure_ascii=False)}})
+        self.assertTrue(result["saved"])
+        self.assertEqual(result["recurrence"], "once")
+
     def test_failed_source_turn_drops_unconfirmed_task(self):
         turn, _ = self.repository.create_or_get(MessageInput(
             "user", "mira", "qq:test", "failed", "明天九点提醒我带简历", self.now.isoformat()
@@ -295,6 +312,7 @@ class ScheduledTests(unittest.TestCase):
         ).fetchone()[0], 2)
 
     def test_recurring_chat_request_and_explicit_missed_policy(self):
+        self.now = datetime.now(timezone(timedelta(hours=8)))
         turn, _ = self.repository.create_or_get(MessageInput(
             "user", "mira", "qq:test", "recurring",
             "每周这个时候帮我做个一周复盘", self.now.isoformat()
